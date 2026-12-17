@@ -9,9 +9,10 @@
 [![Python](https://img.shields.io/pypi/pyversions/neo-agent-cli)](https://pypi.org/project/neo-agent-cli/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-9c6acc.svg)](LICENSE)
 
-**Neo is an open-source, CLI-first AI coding agent that fixes real
-software bugs end-to-end — and refuses to report success until the
-repo's own test suite proves it.** One system where a Docker-sandboxed
+**Neo is an open-source coding harness being built as a general-purpose
+daily coding assistant.** Implementation, investigation, refactoring, debugging,
+testing and review are first-class work. Bug fixing is one workflow; a run
+earns verified completion only through declared test evidence. One system where a Docker-sandboxed
 agent loop, a concurrent checkpointing runtime, a persistent
 cross-agent memory layer (exposed via MCP), and **adaptive model
 routing by predicted difficulty** are integrated deliberately — the
@@ -53,9 +54,12 @@ existing user that nothing important changed.
 > A parallel gate ran both engines against the same 10 real bugs in 5 real
 > open-source projects ([`docs/release-verdict.md`](docs/release-verdict.md)):
 > the `daily` path — the new default — scored **0/10**; the `legacy_agent`
-> path it replaces scored **10/10**. The kernel's security policy refuses to
-> let the agent *read* the test that defines success, so it stops after one
-> turn, every time. Fixing that is the release blocker.
+> path it replaces scored **10/10**. That historical gate exposed a policy
+> denial when reading protected tests. The fresh Docker rerun found two more
+> source/search defects; after their repair, a separate daily run passed
+> **10/10** tasks. These runs use scripted models. Integration, live-model
+> quality and release certification remain outstanding; see the
+> [current audit](docs/current-status-and-plan.md).
 
 **Nothing has been published, tagged, pushed, or uploaded.**
 

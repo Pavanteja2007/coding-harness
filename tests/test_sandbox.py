@@ -615,8 +615,7 @@ class TestSandboxIntegration:
         owning process is hard-killed (scheduler crash kill) gets reaped
         by a SURVIVING process, not left burning VM resources until its
         command finishes."""
-        import subprocess
-        import sys
+        import signal
         import textwrap
 
         (tmp_path / "victim_repo").mkdir()
@@ -625,11 +624,15 @@ class TestSandboxIntegration:
         # child: start a long-running container, then get hard-killed
         # from outside (no cleanup chance, like a scheduler crash kill).
         child = tmp_path / "orphan_child.py"
+        owner_file = tmp_path / "owner.pid"
         child.write_text(
             textwrap.dedent(f"""
+            import os
             import sys
+            from pathlib import Path
             sys.path.insert(0, {str(Path(sb.__file__).parents[1])!r})
             from execution.sandbox import execute_sandboxed
+            Path({str(owner_file)!r}).write_text(str(os.getpid()), encoding="ascii")
             execute_sandboxed({str(repo)!r}, "sleep 120", 110)
         """),
             encoding="utf-8",
@@ -643,7 +646,16 @@ class TestSandboxIntegration:
         # wait for the child's container to actually be running
         deadline = time.time() + 120
         running = []
+        owner_pid = None
         while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if owner_pid is None:
+                try:
+                    owner_pid = int(owner_file.read_text(encoding="ascii"))
+                except (OSError, ValueError):
+                    time.sleep(0.1)
+                    continue
             ls = subprocess.run(
                 ["docker", "ps", "--filter", "name=hexec-", "--format", "{{.Names}}"],
                 capture_output=True,
@@ -656,7 +668,7 @@ class TestSandboxIntegration:
             running = [
                 n
                 for n in ls.stdout.split()
-                if sb._container_pid_from_name(n) == proc.pid
+                if sb._container_pid_from_name(n) == owner_pid
             ]
             if running:
                 break
@@ -670,7 +682,7 @@ class TestSandboxIntegration:
             )
 
         # hard-kill the child (TerminateProcess semantics, no cleanup)
-        proc.kill()
+        os.kill(owner_pid, signal.SIGTERM)
         proc.wait(timeout=30)
         time.sleep(2.0)  # let the CLI pipe close; container stays Up
 

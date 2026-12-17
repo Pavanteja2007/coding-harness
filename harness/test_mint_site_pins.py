@@ -3,14 +3,14 @@ divergences between them are pinned EXACTLY rather than described.
 
 **Read this first, because the prompt's framing and the tree disagree.**
 `phases/DOCTRINE.md` §2 and `phases/README.md` standing-invariant #1 both say
-`completed_verified` is minted at exactly ONE place. It is minted at **FOUR**,
-all four reachable. Wave 1 found this and recorded it; Wave 2's job is to PIN
+`completed_verified` is minted at exactly ONE place. It is minted at **THREE**,
+all three reachable after removal of the unsafe legacy engine. Wave 1 found this and recorded it; Wave 2's job is to PIN
 it, and the pin must assert the number that is actually true rather than the
 number the doctrine claims. Asserting `1` would require editing a mint
 CONDITION, which this wave forbids outright.
 
-So `MINT_SITES_EXPECTED = 3` and the two divergences are pinned as exact
-assertions. A collapse to one fails this file until the constant moves in the
+So `MINT_SITES_EXPECTED = 1`. Missing/error-bearing evidence is rejected,
+and the removed engine is pinned absent. A collapse to one fails this file until the constant moves in the
 same change — which is the only moment that collapse gets reviewed on purpose.
 
 ## Why AST and not a grep
@@ -51,20 +51,16 @@ DOCUMENTATION = "documentation"
 #: _the_doctrine_says_so` asserts the doctrine text still says "one", so the
 #: divergence between the claim and the tree cannot be quietly resolved by
 #: editing this constant.
-MINT_SITES_EXPECTED = 3
+MINT_SITES_EXPECTED = 1
 
 #: What the doctrine claims, quoted from the tree so the pin reads the real file
 #: rather than a copy that can drift.
 DOCTRINE_FILE = HARNESS_ROOT.parent / "phases" / "DOCTRINE.md"
 
-#: The four files that currently DECIDE the value, pinned by name. A count is a
+#: The three files that currently DECIDE the value, pinned by name. A count is a
 #: weaker statement than a set: a fifth site in a new module while one of these
 #: stopped minting would hold the count and fail nothing.
-EXPECTED_MINT_FILES: Set[str] = {
-    "agent_kernel/completion.py",
-    "agent_kernel/verified.py",
-    "agent_loop_step.py",
-}
+EXPECTED_MINT_FILES: Set[str] = {"../shared/verification.py"}
 
 #: Files allowed to construct a terminal status at all. A new status-deciding
 #: module must be added here on purpose, before anyone classifies it.
@@ -88,12 +84,18 @@ class Occurrence:
 
 
 def _harness_sources() -> List[Path]:
+    """Audit production harness sources and the shared verification authority."""
     return sorted(
-        path
-        for path in HARNESS_ROOT.rglob("*.py")
-        if "__pycache__" not in path.parts
-        and "_stubs" not in path.parts
-        and not path.name.startswith("test_")
+        [
+            *[
+                path
+                for path in HARNESS_ROOT.rglob("*.py")
+                if "__pycache__" not in path.parts
+                and "_stubs" not in path.parts
+                and not path.name.startswith("test_")
+            ],
+            HARNESS_ROOT.parent / "shared" / "verification.py",
+        ]
     )
 
 
@@ -219,7 +221,11 @@ def enumerate_occurrences() -> List[Occurrence]:
         tree = ast.parse(source)
         parents = _parents(tree)
         docs = _docstring_nodes(tree)
-        relative = path.relative_to(HARNESS_ROOT).as_posix()
+        relative = (
+            "../shared/verification.py"
+            if path.parent.name == "shared"
+            else path.relative_to(HARNESS_ROOT).as_posix()
+        )
         lines = source.splitlines()
 
         for node in ast.walk(tree):
@@ -343,165 +349,23 @@ def test_no_module_outside_the_declared_set_decides_a_status() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_mint_count_is_not_one_because_the_doctrine_says_so() -> None:
-    """The gap between the CLAIM and the TREE is itself pinned.
-
-    `phases/DOCTRINE.md` §2 says the value is minted at exactly one place. It is
-    minted at three. Asserting the doctrine text still says "one" is what stops
-    this round's `MINT_SITES_EXPECTED = 3` from quietly becoming the new
-    doctrine: the day someone edits the doctrine to match the code, this test
-    fails and asks them to reconcile the two in the same change, which is the
-    only moment the divergence gets an owner.
-
-    Read from the file rather than from a copy, so a rewrite of the prose shows
-    up here instead of leaving a stale claim pinned in a test.
-    """
-    if not DOCTRINE_FILE.exists():
-        # The file is untracked in some trees; the mint count above still holds,
-        # and a missing doctrine is not a reason to fail a harness suite.
-        return
-    text = DOCTRINE_FILE.read_text(encoding="utf-8", errors="replace")
-    lowered = text.lower()
-    assert "completed_verified" in lowered, (
-        "phases/DOCTRINE.md no longer mentions completed_verified; the mint "
-        "gate's standing invariant moved. Read it before touching this file - "
-        "the recorded four-site divergence may have been resolved upstream."
-    )
-    claims_single = any(
-        marker in lowered
-        for marker in (
-            "exactly one place",
-            "exactly one site",
-            "minted at exactly one",
-            "one single mint",
-        )
-    )
-    if not claims_single:
-        return
-    assert MINT_SITES_EXPECTED != 1, (
-        "the doctrine still claims `completed_verified` is minted at exactly "
-        "ONE place and MINT_SITES_EXPECTED is now 1. If the four sites were "
-        "collapsed, that is the real fix the round recorded — update "
-        "phases/DOCTRINE.md in the same change so the claim matches the tree."
-    )
+def test_the_single_mint_now_matches_the_doctrine() -> None:
+    """The unchanged doctrine and the measured production authority agree."""
+    assert "exactly one place" in DOCTRINE_FILE.read_text(encoding="utf-8")
+    assert MINT_SITES_EXPECTED == len(MINTS) == 1
 
 
-def test_the_three_mint_conditions_are_recorded_with_their_exact_differences() -> None:
-    """The four mint CONDITIONS, pinned so none can widen silently.
-
-    This is the harness-side half of the divergence that
-    `tests/test_agent_loop_matrix.py::test_the_three_mint_conditions_agree_
-    across_the_tree` documents (that test is T5's lane; it still passes and
-    still documents both divergences, verified here).
-
-    The three conditions, as measured:
-
-    | site | condition | looser than the pure core? |
-    |---|---|---|
-    | `agent_kernel/completion.py` | `target ∧ regression(default True) ∧ ¬flaky ∧ ¬error` | no — strictest |
-    | `agent_kernel/verified.py` | `target ∧ regression ∧ ¬flaky` — **no `¬error`** | **yes**: an error-bearing block reads clean |
-        | `agent_loop_step.py` | `¬error ∧ target ∧ regression ∧ ¬flaky`, absent = False | no |
-
-    Asserted by reading each site's CONDITION, not by importing and calling. A
-    behavioural probe would pin the ANSWER without pinning the CONDITION, and the
-    condition is what a future edit changes.
-
-    **The condition is not always in the same function as the mint.** The pure
-    core's mint is `CompletionStatus.COMPLETED_VERIFIED.value if clean else ...`
-    and `clean` comes from `_evidence_is_clean`, ~230 lines below. Reading only
-    the lines above the mint would therefore pass vacuously for the strict site
-    and say nothing about it — so each site's CONDITION SOURCE is resolved
-    explicitly below, and the term is asserted there.
-    """
-    # relative file -> (enclosing function, required terms inside it)
-    #
-    # `completion.py` inlines the condition in the same function as the mint
-    # (`passed = ... and not verification.get("error")`); the other three read it
-    # from a named helper. Both shapes are pinned, by NAME, because a line
-    # anchor breaks on every unrelated edit above it.
-    conditions = {
-        # (enclosing function, terms that must appear inside it)
-        "agent_kernel/completion.py": ("finish", ("error",)),
-        "agent_loop_step.py": ("_evidence_is_clean", ("error",)),
-        "agent_kernel/verified.py": ("run", ()),
-    }
-    for relative, (symbol, required) in conditions.items():
+def test_all_consumers_delegate_evidence_decisions_to_the_shared_authority() -> None:
+    """Duplicating an evidence conjunction in an adapter reopens the divergence."""
+    for relative, symbol, called in (
+        ("agent_kernel/completion.py", "finish", "completion_from_verification"),
+        ("agent_kernel/verified.py", "run", "completion_from_verification"),
+        ("agent_loop_step.py", "step", "completion_from_verification"),
+        ("agent_loop.py", "_evidence_is_clean", "verification_is_clean"),
+    ):
         body = _function_body(relative, symbol)
-        assert body is not None, (
-            f"{relative} no longer defines {symbol}(); the recorded mint "
-            "condition for that site cannot be read, so this pin is asserting "
-            "nothing about it. Find where the condition went and update this "
-            "table in the same change."
-        )
-        for term in required:
-            assert term in body.lower(), (
-                f"{relative}::{symbol} no longer references `{term}`. The pure "
-                "core requires the evidence to carry NO error, and that term "
-                "disappearing from a strict site is exactly the widening this "
-                "pin exists to stop."
-            )
-
-    # The strict sites must also default an ABSENT regression term to False, and
-    # the loose one to True — that is divergence #2, and it is the difference
-    # between "an evidence block that omits a term cannot claim it" and "it can".
-    pure = _function_body("agent_loop_step.py", "_evidence_is_clean") or ""
-    pure_get = _get_call_arguments(pure, "regression_passed")
-    assert pure_get is not None, (
-        "the pure core's `_evidence_is_clean` no longer reads "
-        "`regression_passed` at all. The recorded divergence #2 compares the two "
-        "engines' handling of an ABSENT regression term, so one that does not read "
-        "the term cannot be compared — update this pin in the same change."
-    )
-    assert "True" not in pure_get, (
-        f"the pure core's `_evidence_is_clean` reads regression_passed as "
-        f"{pure_get!r}, i.e. it now defaults a MISSING term to True. That is "
-        "recorded divergence #2 and it is the direction that matters: an evidence "
-        "block which omits a term must not be able to claim it."
-    )
-    # P2/W1-T2 INVERTED PIN. Divergence #2 ("a MISSING regression_passed
-    # defaults to True") was asserted against `agent_kernel/legacy.py`. That
-    # engine is DELETED, so the divergence is closed by REMOVAL rather than by
-    # tightening — which is the stronger of the two fixes. This test therefore
-    # fails the day the file comes back, and says why: a re-added engine that
-    # defaults an absent evidence term to True is the defect the divergence
-    # named, and a deleted engine is the only version of it that cannot.
-    legacy_file = HARNESS_ROOT / "agent_kernel" / "legacy.py"
-    assert not legacy_file.exists(), (
-        "harness/agent_kernel/legacy.py is BACK. P2/W1-T2 deleted the legacy "
-        "general-agent engine (1,561 lines out of harness/agent_loop.py plus "
-        "this module) because it ran a SECOND general-agent loop whose shell "
-        "path bypassed Boundary-1 resolution and executed bash on the live "
-        "host. If a caller genuinely needs it back, that is a new engine with "
-        "a new name and a contained command path — not a resurrection of the "
-        "one whose `clean` condition defaulted an absent `regression_passed` "
-        "to True. Re-add it as a separate, reviewed change and update "
-        "MINT_SITES_EXPECTED in the same commit."
-    )
-
-    # And divergence #1: the two loose sites must NOT reference `error` in the
-    # `clean` computation, i.e. an evidence block that also carries an error
-    # still reads as clean to them.
-    #
-    # Read from the `clean = ...` assignment rather than from the whole
-    # enclosing function: `run()` in both modules handles verifier FAILURES
-    # afterwards and legitimately mentions `error` there, so a whole-body check
-    # would be a pin that cannot discriminate the thing it claims to.
-    for relative in ("agent_kernel/verified.py",):
-        body = _function_body(relative, "run") or ""
-        clean_expr = _assignment_rhs(body, "clean")
-        assert clean_expr, (
-            f"{relative}::run no longer assigns a `clean` expression; the "
-            "recorded divergence #1 cannot be read. Find where the mint "
-            "condition moved and update this pin in the same change."
-        )
-        assert "error" not in clean_expr.lower(), (
-            f"{relative}'s `clean = ...` now references `error`, so recorded "
-            "divergence #1 (an error-bearing evidence block reads clean) has "
-            "been CLOSED. Delete this assertion and record the fix — a verifier "
-            "that crashed and left stale booleans behind must not mint a pass, so "
-            "this is the RIGHT direction, but it is a behaviour change and it "
-            "has to be a recorded one rather than a silently absorbed fix."
-        )
+        assert body and called in body, (relative, symbol)
+    assert not (HARNESS_ROOT / "agent_kernel/legacy.py").exists()
 
 
 def _get_call_arguments(function_source: str, key: str) -> Optional[str]:
@@ -729,7 +593,7 @@ def test_the_mints_are_all_reachable_live_code() -> None:
 
     Asserted by checking each of the three is registered in the kernel's strategy
     registry or dispatched by name, so the count in `MINT_SITES_EXPECTED`
-    describes live code rather than four orphaned copies.
+    describes live code rather than orphaned copies.
     """
     kernel = (HARNESS_ROOT / "agent_kernel" / "kernel.py").read_text(
         encoding="utf-8-sig", errors="replace"
@@ -760,5 +624,5 @@ def test_the_mints_are_all_reachable_live_code() -> None:
 
     loop = (HARNESS_ROOT / "agent_loop.py").read_text(encoding="utf-8-sig")
     assert "run_agent_stepped" in loop, (
-        "the stepped engine that owns the fourth mint is unreachable"
+        "the stepped engine that owns the stepped mint is unreachable"
     )

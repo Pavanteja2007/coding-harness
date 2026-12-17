@@ -364,6 +364,9 @@ def test_index_compaction_preserves_every_session(tmp_path):
     assert receipt["rows"] == 200
     after = {row["session_id"] for row in session_mod.index_records()}
     assert after == before
+    item = session_mod.index_records(limit=1)[0]
+    item["status"] = "changed by caller"
+    assert session_mod.index_records(limit=1)[0]["status"] == "completed"
     # The snapshot is the fast read path and the journal is folded in.
     assert (session_mod.index_dir() / "index.json").is_file()
     assert (session_mod.index_dir() / "index.jsonl").stat().st_size == 0
@@ -381,6 +384,17 @@ def test_index_compaction_preserves_every_session(tmp_path):
     assert "sess-after-compact" in {
         row["session_id"] for row in session_mod.index_records()
     }
+    assert session_mod.index_session(
+        {
+            "session_id": "sess-after-compact",
+            "status": "resumable",
+            "updated_at": 2000.0,
+        }
+    )
+    latest, previous = session_mod.cross_repo_sessions(limit=2)
+    assert latest["session_id"] == "sess-after-compact"
+    assert latest["status"] == "resumable"
+    assert previous["session_id"] != latest["session_id"]
 
 
 # -- load-invariant wall-clock budgets -------------------------------------

@@ -47,11 +47,13 @@ def test_token_catalog_covers_surface_and_state_roles():
         "approval",
     }
     assert required <= set(tokens)
-    assert tokens["bg_base"] == "#000000"
-    assert tokens["bg_panel"] == "#0A0A0A"
-    assert tokens["accent_text"] == "#E8114A"
-    assert tokens["accent_glow"] == "#FF7A93"
-    assert tokens["text_secondary"] == "#8A8A8A"
+    assert tokens["bg_base"] == "#191525"
+    assert tokens["bg_panel"] == "#282038"
+    assert tokens["accent_text"] == "#F3CE8A"
+    assert tokens["accent_glow"] == "#C6B0FF"
+    assert tokens["text_secondary"] == "#C1B3D0"
+    assert tokens.style("bg_base", background="accent_glow") == "#191525 on #C6B0FF"
+    assert tokens.style("bg_base", background="accent_text") == "#191525 on #F3CE8A"
     assert all(value.startswith("#") for value in tokens.values())
 
 
@@ -137,18 +139,14 @@ def test_truecolor_256_and_16_profiles_render_without_literal_leakage(monkeypatc
     cases = (
         (theme.ColorDepth.TRUECOLOR, "38;2;"),
         (theme.ColorDepth.ANSI256, "38;5;"),
-        (theme.ColorDepth.ANSI16, "31m"),
+        (theme.ColorDepth.ANSI16, "33m"),
     )
     for depth, _marker in cases:
         tokens = theme.resolve_theme(env={}, depth=depth)
         assert tokens.color_enabled, f"{depth.name} must keep colour enabled"
         accent = tokens.style("accent")
         if depth is theme.ColorDepth.TRUECOLOR:
-            # Only truecolor can carry the exact brand crimson; the reduced
-            # depths deliberately downshift the palette (ANSI256 accent is
-            # #FF005F), so pinning the exact hex there would be asserting the
-            # downshift is a bug.
-            assert accent.lower() == "#e8114a", (
+            assert accent.lower() == "#f3ce8a", (
                 f"truecolor accent degraded to {accent!r}"
             )
         else:
@@ -184,7 +182,7 @@ def test_truecolor_256_and_16_profiles_render_without_literal_leakage(monkeypatc
         rendered = completed.stdout
         assert "active" in rendered, rendered
         assert marker in rendered, f"{depth.name} render {rendered!r} lacks {marker!r}"
-        assert "#e8114a" not in rendered.lower(), rendered
+        assert "#f3ce8a" not in rendered.lower(), rendered
 
 
 def test_no_color_and_dumb_preview_are_plain_and_lossless():
@@ -450,8 +448,8 @@ def test_state_markers_degrade_to_ascii_and_never_to_nothing():
 def test_no_two_states_are_identical_without_hue():
     """The load-bearing accessibility assertion.
 
-    At 16 colors the palette provably collapses (`accent_text` and `error`
-    both resolve to #FF0000), and under NO_COLOR there is no hue at all.  So
+    At 16 colors, activity and warnings both resolve to yellow. Under
+    NO_COLOR there is no hue at all. So
     the (marker, label) pair must be unique per state at EVERY depth — if it
     were not, a state would be readable only as a color, which the terminal
     accessibility gate forbids.
@@ -471,20 +469,18 @@ def test_channel_report_names_the_hue_collisions_instead_of_hiding_them():
     assert sixteen["hue"] is True
     assert sixteen["marker"] is True and sixteen["text"] is True
     collisions = {tuple(entry["states"]): entry for entry in sixteen["hue_collisions"]}
-    assert ("active", "error") in collisions, sorted(collisions)
-    active_error = collisions[("active", "error")]
-    assert active_error["resolved"] == "#FF0000"
-    assert "marker:◆" in active_error["separated_by"]
-    assert "text:active" in active_error["separated_by"]
-    # 16-color also folds four states onto white; a receipt that only
-    # mentioned the crimson pair would be under-reporting.
-    assert ("focus", "hover", "pending", "streaming") in collisions, sorted(collisions)
+    active_warning = collisions[("active", "approval", "unverified", "warning")]
+    assert active_warning["resolved"] == "#FFFF00"
+    assert f"marker:{theme.state_marker('active')}" in active_warning["separated_by"]
+    assert "text:active" in active_warning["separated_by"]
+    assert ("focus", "hover", "pending") in collisions, sorted(collisions)
     assert sixteen["unmapped_tokens"] == {}
 
     truecolor = theme.channel_report(theme.resolve_theme(env={}, depth="truecolor"))
-    assert ("active", "error") not in {
-        tuple(entry["states"]) for entry in truecolor["hue_collisions"]
-    }
+    assert all(
+        not {"active", "warning"} <= set(entry["states"])
+        for entry in truecolor["hue_collisions"]
+    )
 
     plain = theme.channel_report(theme.resolve_theme(env={}, depth="none"))
     assert plain["hue"] is False
@@ -588,11 +584,11 @@ def test_theme_preview_states_the_degradation_at_every_depth(depth):
     report = theme.channel_report(tokens)
     assert f"collisions {report['hue_collision_count']}" in preview
     if depth == "none":
-        assert "[#000000]" not in preview
+        assert f"[{tokens['bg_base']}]" not in preview
         assert "[ ]" in preview
         assert "no color is emitted at this depth" in preview
     else:
-        assert "[#000000]" in preview
+        assert f"[{tokens['bg_base']}]" in preview
 
 
 def test_theme_report_includes_the_state_and_coverage_receipts():
@@ -636,12 +632,7 @@ CHROME_MODULES = (
 #: Documented, deliberate exceptions.  Each one is a value the design system
 #: names as exempt; a new entry needs a reason in this table, which is what
 #: makes adding one a decision rather than a convenience.
-LITERAL_COLOR_EXEMPTIONS = {
-    ("cli/ui.py", 1317): (
-        "_NEO_RAMP is the LOCKED logo gradient; NEO_DESIGN_SYSTEM.md exempts "
-        "its per-column interpolation stops from the token contract"
-    ),
-}
+LITERAL_COLOR_EXEMPTIONS: dict[tuple[str, int], str] = {}
 
 _HEX_LITERAL = re.compile(r"#[0-9A-Fa-f]{6}\b")
 _NAMED_LITERAL = re.compile(

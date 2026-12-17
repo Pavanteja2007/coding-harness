@@ -1,4 +1,4 @@
-﻿"""History durability: the eight vectors, the GC, and what a background job may read.
+"""History durability: the eight vectors, the GC, and what a background job may read.
 
 Wave 1 built the structure -- a lineage of sessions, an append-only entry tree,
 a leased job queue. **This module is the adversarial pass over it**, and it

@@ -384,24 +384,20 @@ class ReadBeforeEditVerdict:
 
 
 def _paths_of(tool_name: str, arguments: Mapping[str, Any]) -> Tuple[str, ...]:
-    """Return the repository paths one call would write.
-
-    ``apply_patch`` carries several paths inside its patch text, so it is not
-    parsed here: the gate runs on the paths the call NAMES, and a patch's
-    targets are the digest check's business (``_patch_paths`` there). A gate
-    that parsed patch hunks would be a second patch parser, and this repository
-    has already paid for that class of bug.
-    """
+    """Return paths named by a typed mutation, including patch preimages."""
     data = dict(arguments or {})
     if tool_name == "apply_patch":
-        return ()
-    candidates = []
-    for key in ("path", "destination_path", "source_path", "target", "file"):
-        value = data.get(key)
-        if isinstance(value, str) and value.strip():
-            candidates.append(value.strip())
-            break
-    return tuple(candidates)
+        from .tools import _patch_paths
+
+        return tuple(_patch_paths(str(data.get("patch") or "")))
+    keys = ("path", "destination_path", "source_path", "target", "file")
+    return tuple(
+        dict.fromkeys(
+            data[key].strip()
+            for key in keys
+            if isinstance(data.get(key), str) and data[key].strip()
+        )
+    )
 
 
 def check_read_before_edit(
@@ -443,7 +439,7 @@ def check_read_before_edit(
        around. An empty acknowledgment string is NOT an override, so a caller
        cannot acknowledge by accident.
     """
-    if str(side_effect_class or "") == "read_only":
+    if side_effect_class and side_effect_class not in READ_GATED_SIDE_EFFECT_CLASSES:
         return ReadBeforeEditVerdict(ok=True)
     if ledger is None:
         return ReadBeforeEditVerdict(ok=True)
@@ -497,7 +493,9 @@ def check_read_before_edit(
             acknowledgment=reason,
             paths_checked=paths,
         )
-    return ReadBeforeEditVerdict(ok=False, refusals=tuple(refusals), paths_checked=paths)
+    return ReadBeforeEditVerdict(
+        ok=False, refusals=tuple(refusals), paths_checked=paths
+    )
 
 
 def read_before_edit_report(
@@ -524,7 +522,10 @@ def read_before_edit_report(
         "acknowledged": sum(1 for item in gated if item.acknowledged),
         "reasons": sorted({r.reason for item in gated for r in item.refusals}),
         "armed_and_did_nothing": bool(
-            (read_before_edit_enabled(config) or read_before_edit_same_turn_enabled(config))
+            (
+                read_before_edit_enabled(config)
+                or read_before_edit_same_turn_enabled(config)
+            )
             and ledger is not None
             and not gated
         ),

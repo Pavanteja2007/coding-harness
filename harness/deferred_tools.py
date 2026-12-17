@@ -495,6 +495,8 @@ def deferred_cache_key(
     provider: str = "",
     rich_descriptions: bool = True,
     activated: Iterable[str] = (),
+    withheld: Iterable[str] = (),
+    incompatible: Iterable[str] = (),
 ) -> str:
     """Return the cache key for one deferred-set decision.
 
@@ -524,6 +526,8 @@ def deferred_cache_key(
         "activated": sorted(
             {str(item).strip().lower() for item in activated or ()}
         ),
+        "withheld": sorted(set(withheld)),
+        "incompatible": sorted(set(incompatible)),
         "threshold": round(float(threshold), 6),
         "window": int(context_window or 0),
         "model": str(model or "").strip().lower(),
@@ -1139,6 +1143,7 @@ class DeferredToolState:
         two and IS in the receipt. Passing them through one filter is exactly the
         conflation this module's docstring refuses.
         """
+        withheld = frozenset(withheld)
         key = deferred_cache_key(
             catalog_fingerprint="|".join(sorted(self.catalog_names)),
             deferred=(),
@@ -1149,6 +1154,8 @@ class DeferredToolState:
             model=self.model,
             provider=self.provider,
             rich_descriptions=self.rich_descriptions,
+            withheld=withheld,
+            incompatible=incompatible,
         )
         value, event = self.cache.get_or_build(
             key, lambda: self._compute(incompatible, withheld)

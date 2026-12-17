@@ -1018,6 +1018,7 @@ class ModelRecovery:
         cap_backoff_s: float = 8.0,
         sleep: Callable[[float], None] = time.sleep,
         label: str = "",
+        secrets: Sequence[Any] = (),
     ) -> None:
         self.trace = trace
         self.max_attempts = max(1, int(max_attempts))
@@ -1025,6 +1026,7 @@ class ModelRecovery:
         self.cap_backoff_s = max(self.base_backoff_s, float(cap_backoff_s))
         self._sleep = sleep
         self.label = str(label or "")
+        self._secrets = tuple(secrets)
         self.attempts = 0
         self.recoveries = 0
         self.last_failure: Optional[ModelFailure] = None
@@ -1073,7 +1075,11 @@ class ModelRecovery:
                         "attempt": attempt,
                         "max_attempts": self.max_attempts,
                         "kind": failure.kind,
-                        "detail": failure.detail,
+                        "detail": redact_text_for_journal(
+                            failure.detail,
+                            where="ModelRecovery.detail",
+                            secrets=self._secrets,
+                        ),
                         "status_code": failure.status_code,
                         "retryable": failure.retryable,
                         "terminal": failure.terminal,

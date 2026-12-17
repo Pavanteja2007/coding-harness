@@ -11,6 +11,42 @@ from typing import Any, Dict, List, Mapping, Optional
 
 SCHEMA_VERSION = 1
 
+# The live registry vocabulary is shared so schedulers need not import the
+# kernel's runtime dependencies or maintain an independent copy.
+AGENT_STRATEGIES = (
+    "agent_step",
+    "daily",
+    "verified_fix",
+    "planning",
+    "question",
+    "research",
+)
+
+AGENT_STRATEGY_ALIASES = {
+    "fix": "verified_fix",
+    "verified": "verified_fix",
+    "daily_coding": "daily",
+    "question_research": "question",
+    "build": "daily",
+    "explore": "research",
+    "review": "question",
+    "ask": "question",
+    "legacy_agent": "agent_step",
+}
+
+
+def canonical_agent_strategy(value: Any) -> str:
+    """Resolve a strategy spelling against the shared registry or raise.
+
+    Assumes a scalar strategy name; empty values retain the daily default.
+    Deprecated aliases select an existing engine, never a fallback engine.
+    """
+    name = str(value or "daily").strip().lower()
+    name = AGENT_STRATEGY_ALIASES.get(name, name)
+    if name not in AGENT_STRATEGIES:
+        raise ValueError(f"unknown agent strategy: {name}")
+    return name
+
 
 class CompletionStatus(str, Enum):
     """Canonical terminal or suspended outcome for one agent run."""

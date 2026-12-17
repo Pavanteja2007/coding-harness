@@ -1,3 +1,25 @@
+## Daily-driver acceptance (2026-11-19)
+
+Use `daily-driver-readiness.md` for the current checklist and continuation
+receipts. Verification decisions share one authority. The older counts below
+describe the earlier checkout.
+
+## Engine continuation (2026-11-17)
+
+Current integration receipts are in current-status-and-plan.md. Legacy engine
+removal is complete with deprecated API aliases; daily remains default. Host
+checks and Docker fixture evaluation pass. Three completion mint sites remain;
+this is not phase/release certification. Keep the historical shadow findings
+separate from the fresh pinned-repository result.
+
+# Current integration audit (2026-11-17)
+
+Start with `current-status-and-plan.md`: actual `main`/`_staging` branch split,
+isolated tests, first bounded integration, remaining defects, daily-driver
+roadmap. Older status prose below is historical, not a fresh measurement.
+Selected staging P3/P4 suites pass; its broader sweep is red, so no wholesale
+cutover is certified. No release or live-provider run occurred.
+
 # R2-18 — Release and adoption engineering (2026-09-27)
 
 This is the handoff for the release/adoption surface: `pyproject.toml`,
@@ -465,3 +487,7 @@ as A11Y-01.
 8. **The accessibility receipts are only reproducible on the machine that made
    them** until R3 lands. `docs/accessibility.md` §5.2 explains why. Do not cite
    an a11y number in a release note without that caveat.
+
+The 2026-11-20 product walkthrough and execution order are at the top of
+`current-status-and-plan.md`. The A–F plan and the original integration audit
+remain below for phase details. Link fresh receipts from `daily-driver-readiness.md`.

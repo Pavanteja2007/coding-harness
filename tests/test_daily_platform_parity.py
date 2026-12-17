@@ -170,46 +170,20 @@ class TestTheDailyPathOnARealWindowsTree:
 
         assert target.read_bytes() == b"a\r\nb\nNEW\nc\r\nd"
 
-    def test_the_daily_edit_homogenises_a_mixed_newline_file(self, tmp_path):
-        """MEASURED DEFECT, owner: ``harness/agent_kernel/workspace.py``.
-
-        The real workspace guard reads with universal newlines and writes with
-        ``os.linesep``, so a mixed file is silently rewritten to one style and
-        lines the run never touched change bytes.  This test pins the measured
-        shape so the fix is loud: the day ``edit()`` routes through
-        ``shared.platform.write_preserving``, this assertion fails and has to
-        be updated deliberately rather than drifting.
-        """
+    def test_the_daily_edit_preserves_mixed_newlines(self, tmp_path):
+        """A workspace edit preserves the original bytes outside the replacement."""
         from harness.agent_kernel.workspace import WorkspaceJournal
 
         target = tmp_path / "mixed.txt"
-        target.write_bytes(b"a\r\nb\nTARGET\nc\r\n")
+        original = b"a\r\nb\nTARGET\nc\r\n"
+        target.write_bytes(original)
 
         WorkspaceJournal(tmp_path).edit("mixed.txt", "TARGET", "NEW")
 
-        after = target.read_bytes()
-        assert after == b"a\r\nb\r\nNEW\r\nc\r\n", (
-            f"the daily edit homogenised a mixed-newline file; observed {after!r}"
-        )
-        # The untouched LF lines are the ones that changed, which is the part
-        # that matters: the damage is to lines the run never read.
-        assert b"b\n" not in after and b"c\n" not in after
+        assert target.read_bytes() == original.replace(b"TARGET", b"NEW")
 
-    def test_the_daily_edit_converts_an_lf_file_to_crlf(self, tmp_path):
-        """MEASURED DEFECT, owner: ``harness/agent_kernel/workspace.py``.
-
-        The mirror image of the mixed case and the more common one: a file
-        stored with LF endings is rewritten as CRLF in full, because
-        ``read_text`` normalises to ``\\n`` and ``write_text`` re-emits
-        ``os.linesep``.
-
-        The consequence is not cosmetic and it is not hypothetical. With
-        ``core.autocrlf=false`` -- what CI and every Linux checkout use -- a
-        one-token edit to a two-line LF file makes ``git diff --numstat``
-        report **2 additions and 2 deletions**: the entire file. The review
-        surface, which is the product's central promise, is showing a
-        whole-file rewrite for a one-token change.
-        """
+    def test_the_daily_edit_preserves_lf_on_windows(self, tmp_path):
+        """Editing an LF file retains LF on disk regardless of the host default."""
         from harness.agent_kernel.workspace import WorkspaceJournal
 
         target = tmp_path / "mod.py"
@@ -218,14 +192,7 @@ class TestTheDailyPathOnARealWindowsTree:
 
         WorkspaceJournal(tmp_path).edit("mod.py", "return 1", "return 2")
 
-        after = target.read_bytes()
-        assert after == b"def f():\r\n    return 2\r\n", (
-            f"the daily edit converted an LF file to CRLF; observed {after!r}"
-        )
-        assert after != original.replace(b"return 1", b"return 2"), (
-            "if a preserving write has landed, this assertion fails and the "
-            "expected bytes become the original with only the token changed"
-        )
+        assert target.read_bytes() == original.replace(b"return 1", b"return 2")
 
     def test_a_preserving_edit_leaves_an_lf_file_byte_identical_outside_the_edit(
         self, tmp_path
@@ -1099,8 +1066,8 @@ class TestEverySurfaceIsLegibleWithoutHue:
         )
         assert tokens.depth.value == "none"
         assert tokens.color_enabled is False
-        assert pairs[("✔", "verified")] == "verified"
-        assert pairs[("◇", "unverified")] == "unverified"
+        assert pairs[(pf_marker("verified"), "verified")] == "verified"
+        assert pairs[(pf_marker("unverified"), "unverified")] == "unverified"
 
     def test_the_channel_report_says_hue_is_off_rather_than_claiming_it(self):
         """A receipt that reports hue as ON with no hue is a lie a caller acts on.
@@ -1265,7 +1232,8 @@ class TestEverySurfaceIsLegibleWithoutHue:
         """
         from textual.content import Content
 
-        from cli.tui import _ROLE_MAP, _ROLE_RE, _m
+        from cli.theme import RICH_ROLE_TOKENS
+        from cli.tui import _ROLE_RE, _m
 
         # The guard works for a role name inside the regex charset.
         assert _m("[neo.notarealrole]text[/]") == "[none]text[/]"
@@ -1288,7 +1256,7 @@ class TestEverySurfaceIsLegibleWithoutHue:
             f"expected at least 19 _m call sites, found {call_sites}; the call "
             "sites moved and this scope figure is stale"
         )
-        assert len(_ROLE_MAP) >= 20, "the role map shrank; re-measure the scope"
+        assert len(RICH_ROLE_TOKENS) >= 20, "the role table shrank; re-measure the scope"
 
     def test_a_role_token_that_reaches_the_parser_never_deletes_the_message(
         self, tmp_path
@@ -1633,7 +1601,9 @@ class TestTwoInstancesOnOneRepository:
                 ):
                     pytest.fail("the second instance was not refused")
             text = "\n".join(raised.value.lines())
-            assert str(peer.pid) in text
+            ready = tmp_path / f"pf08-peer-{repo.name}.ready"
+            owner = json.loads(ready.read_text(encoding="utf-8"))["pid"]
+            assert f"pid {owner}" in text
             assert "neo (a second session)" in text
             assert "sess-peer001" in text
             # The refusal must not have started a conversation.

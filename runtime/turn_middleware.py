@@ -102,7 +102,12 @@ POLICY_STATUSES: tuple[str, ...] = (
 
 #: The terminal vocabulary a policy may produce. A ``refuse`` may not appear
 #: here — that is the whole distinction — and neither may any completion.
-POLICY_TERMINAL_STATUSES: tuple[str, ...] = ("blocked", "failed", "timeout", "cancelled")
+POLICY_TERMINAL_STATUSES: tuple[str, ...] = (
+    "blocked",
+    "failed",
+    "timeout",
+    "cancelled",
+)
 
 #: The status a ``refuse`` always produces. One value, so "the policy said no"
 #: reads identically wherever it is reported.
@@ -139,9 +144,9 @@ class Turn:
     number: int
     max_turns: int
     elapsed_s: float = 0.0
-    max_wallclock_s: float = 0.0
+    max_wallclock_s: float | None = None
     spent_usd: float = 0.0
-    budget_cap_usd: float = 0.0
+    budget_cap_usd: float | None = None
     reserved_usd: float = 0.0
     cancelled: bool = False
     read_only: bool = False
@@ -205,15 +210,57 @@ WRITE_CLASSES: frozenset[str] = frozenset(
 #: and allowed by another. ``test_protection`` imports it from here.
 READ_ONLY_HEADS: frozenset[str] = frozenset(
     {
-        "cat", "head", "tail", "ls", "dir", "find", "grep", "egrep", "rg", "wc",
-        "file", "stat", "pwd", "which", "type", "echo", "printf", "true", "false",
-        "test", "[", "awk", "jq", "sort", "uniq", "diff", "cmp", "du", "df",
-        "basename", "dirname", "realpath", "readlink", "env", "python", "pytest",
+        "cat",
+        "head",
+        "tail",
+        "ls",
+        "dir",
+        "find",
+        "grep",
+        "egrep",
+        "rg",
+        "wc",
+        "file",
+        "stat",
+        "pwd",
+        "which",
+        "type",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "test",
+        "[",
+        "awk",
+        "jq",
+        "sort",
+        "uniq",
+        "diff",
+        "cmp",
+        "du",
+        "df",
+        "basename",
+        "dirname",
+        "realpath",
+        "readlink",
+        "env",
+        "python",
+        "pytest",
     }
 )
 READ_ONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
-    {"diff", "log", "show", "status", "blame", "ls-files", "branch", "describe",
-     "rev-parse", "shortlog"}
+    {
+        "diff",
+        "log",
+        "show",
+        "status",
+        "blame",
+        "ls-files",
+        "branch",
+        "describe",
+        "rev-parse",
+        "shortlog",
+    }
 )
 #: Shell metacharacters whose presence means the command is a composition rather
 #: than a single verb. A read verb inside a composition is not a read verb.
@@ -268,7 +315,18 @@ def is_read_only_command(command: str) -> bool:
     lowered = body.strip().lower()
     if not lowered:
         return False
-    for marker in ("-delete", "-exec", "rm ", "mv ", "cp ", "chmod", "dd ", "tee ", "patch ", ">"):
+    for marker in (
+        "-delete",
+        "-exec",
+        "rm ",
+        "mv ",
+        "cp ",
+        "chmod",
+        "dd ",
+        "tee ",
+        "patch ",
+        ">",
+    ):
         if marker in lowered:
             return False
     words = re.split(r"\s+", lowered)
@@ -373,7 +431,9 @@ class Refusal:
 
     def __post_init__(self) -> None:
         if self.action not in ("stop", "continue"):
-            raise ValueError(f"Refusal.action must be 'stop' or 'continue', not {self.action!r}")
+            raise ValueError(
+                f"Refusal.action must be 'stop' or 'continue', not {self.action!r}"
+            )
         if self.charged:
             raise ValueError(
                 "a policy refusal is FREE by the repository rule "
@@ -466,7 +526,9 @@ class Decision:
     """
 
     @staticmethod
-    def observe(kind: str, _payload: Mapping[str, Any] | None = None, **data: Any) -> Observation:
+    def observe(
+        kind: str, _payload: Mapping[str, Any] | None = None, **data: Any
+    ) -> Observation:
         """Record something; the turn continues unchanged.
 
         ``_payload`` is merged without letting its keys shadow ``kind``. That is
@@ -490,14 +552,27 @@ class Decision:
         return Mutation(changes=dict(changes))
 
     @staticmethod
-    def refuse(reason: str, *, policy: str = "", turn: int = 0, action: str = "stop", **detail: Any) -> Refusal:
+    def refuse(
+        reason: str,
+        *,
+        policy: str = "",
+        turn: int = 0,
+        action: str = "stop",
+        **detail: Any,
+    ) -> Refusal:
         """Decline. Free, non-retryable, status ``needs_input``."""
-        return Refusal(reason=reason, policy=policy, turn=turn, action=action, detail=dict(detail))
+        return Refusal(
+            reason=reason, policy=policy, turn=turn, action=action, detail=dict(detail)
+        )
 
     @staticmethod
-    def terminate(status: str, reason: str, *, policy: str = "", turn: int = 0, **detail: Any) -> Termination:
+    def terminate(
+        status: str, reason: str, *, policy: str = "", turn: int = 0, **detail: Any
+    ) -> Termination:
         """Stop the run. Charged, terminal, status from the closed set."""
-        return Termination(status=status, reason=reason, policy=policy, turn=turn, detail=dict(detail))
+        return Termination(
+            status=status, reason=reason, policy=policy, turn=turn, detail=dict(detail)
+        )
 
 
 #: What a middleware's ``evaluate`` may return. Distinct from :class:`Decision`,
@@ -564,12 +639,21 @@ class TurnRun:
         self.sequence += 1
         return self.sequence
 
-    def get(self, middleware: str, key: str, default: Any = None, *, run_id: str | None = None) -> Any:
+    def get(
+        self,
+        middleware: str,
+        key: str,
+        default: Any = None,
+        *,
+        run_id: str | None = None,
+    ) -> Any:
         """Read one per-run value. ``run_id`` mismatch raises."""
         self._assert_owner(run_id)
         return self._bucket(middleware).get(key, default)
 
-    def set(self, middleware: str, key: str, value: Any, *, run_id: str | None = None) -> None:
+    def set(
+        self, middleware: str, key: str, value: Any, *, run_id: str | None = None
+    ) -> None:
         """Write one per-run value. ``run_id`` mismatch raises."""
         self._assert_owner(run_id)
         self._bucket(middleware)[key] = value
@@ -973,7 +1057,9 @@ class TurnPolicyPipeline:
         self._phases: tuple[str, ...] = tuple(phases)
         for phase in self._phases:
             if phase not in PHASES:
-                raise MiddlewareOrderError(f"unknown phase {phase!r}; expected one of {PHASES}")
+                raise MiddlewareOrderError(
+                    f"unknown phase {phase!r}; expected one of {PHASES}"
+                )
         self._middlewares: list[Any] = []
         for middleware in middlewares:
             self._append(middleware)
@@ -1183,7 +1269,12 @@ class TurnPolicyPipeline:
                     considered=tuple(considered),
                     stopped_at=middleware.name,
                 )
-        return Outcome(decision=None, phase=phases[-1] if phases else "", turn=current, considered=tuple(considered))
+        return Outcome(
+            decision=None,
+            phase=phases[-1] if phases else "",
+            turn=current,
+            considered=tuple(considered),
+        )
 
     def _apply(self, turn: Turn, mutation: Mutation) -> Turn:
         """Apply a mutation, rejecting undeclared fields.
@@ -1208,8 +1299,12 @@ class TurnPolicyPipeline:
         return {
             "phases": list(self._phases),
             "names": list(self.names),
-            "by_phase": {phase: list(self.names_in_phase(phase)) for phase in self._phases},
-            "can_stop": {m.name: bool(getattr(m, "can_stop", False)) for m in self._middlewares},
+            "by_phase": {
+                phase: list(self.names_in_phase(phase)) for phase in self._phases
+            },
+            "can_stop": {
+                m.name: bool(getattr(m, "can_stop", False)) for m in self._middlewares
+            },
             "semantic_orderings": [rule.describe() for rule in SEMANTIC_ORDERINGS],
             "policy_count": len(self._middlewares),
         }
@@ -1221,7 +1316,9 @@ class TurnPolicyPipeline:
         return f"TurnPolicyPipeline({list(self.names)!r})"
 
 
-def pipeline_report(pipeline: TurnPolicyPipeline, run: TurnRun | None = None) -> dict[str, Any]:
+def pipeline_report(
+    pipeline: TurnPolicyPipeline, run: TurnRun | None = None
+) -> dict[str, Any]:
     """The chain receipt plus, when supplied, the run's own receipt."""
     payload = pipeline.describe()
     payload["run"] = run.receipt() if run is not None else None

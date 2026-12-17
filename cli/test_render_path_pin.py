@@ -470,34 +470,6 @@ def _value_is_clean(expr: ast.AST, clean: set, producers: frozenset) -> bool:
 # ---------------------------------------------------------------------------
 
 DECLARED_RENDER_FUNCTIONS: Dict[Tuple[str, str], str] = {
-    ("capability_view.py", "_cli"): (
-        "P3b: the standalone `python -m cli.capability_view` probe. It prints "
-        "only `capability_lines`' own output plus the FALSE-CAPABILITY verdict "
-        "lines, and every one of those strings crosses `cli.ui.sanitize_text` "
-        "inside this module's `_line`/`_bound` helpers before it reaches the "
-        "print. The values the classifier still cannot see are the LITERAL "
-        "headings this function supplies ('tool surface: ', 'mode: ') and the "
-        "JSON key it dumps from `as_dict()` -- no tool name, reason or "
-        "description reaches this path without the sanitiser one frame below."
-    ),
-    ("interactive.py", "_print_permission"): (
-        "P2/W2: the REPL's ONE permission render path. Every line it prints is "
-        "the output of `cli.permission_ui.render`, which routes every value "
-        "through `ui.sanitize_text` at the render boundary -- so the "
-        "unclassified values here are the TONE wrapper's literal markup tags "
-        "(`[neo.ok]`/`[neo.error]`/`[neo.warn]`) and its newline, not "
-        "permission text. The permission text itself is sanitised one frame "
-        "below, in `permission_ui._sanitise`."
-    ),
-    ("interactive.py", "_render_advisory"): (
-        "The approver's advisory overlay. It renders `ApproverOutcome."
-        "explanation()`, which is built from the CLOSED vocabulary in "
-        "`cli.approval_modes.APPROVER_FAIL_CLOSED_PATHS` plus a clipped, "
-        "sanitised reason, and it wraps that line in `escape()` before "
-        "printing. The reason is ATTACKER-INFLUENCED text (an aux-LLM "
-        "reviewer's own words), so the `escape` on this path is load-bearing, "
-        "not decorative."
-    ),
     ("interactive.py", "_render_review"): (
         "The `/review` renderer. Both branches route through `ui.sanitize_text` "
         "AND `escape` -- including the degraded `except` branch, which is the "
@@ -598,10 +570,19 @@ DECLARED_RENDER_FUNCTIONS: Dict[Tuple[str, str], str] = {
         "`/resume` receipt: a session id this module generated and the turn "
         "count it read. No journal content on the path."
     ),
+    ("interactive.py", "_fork_command"): (
+        "`/fork` receipt: the NEW session id the fork just minted and a turn "
+        "count. The forked turns themselves are not on this path."
+    ),
     ("interactive.py", "_print_feed"): (
         "`/feed` header row. The value is the module's own summary count and "
         "label; the feed ENTRIES are rendered through `tracelog`, which clips "
         "every one of them with `strip_ansi`."
+    ),
+    ("interactive.py", "_render_settled_approval"): (
+        "The approval receipt after a gate closes. The values are the decision "
+        "word and the effect summary `cli.commands.approval_request_view` "
+        "already redacts — that projection is the module's declared boundary."
     ),
     ("interactive.py", "print_run_recovery"): (
         "The killed-run notice. The value is a recovery SENTENCE this module "
@@ -628,10 +609,6 @@ DECLARED_RENDER_FUNCTIONS: Dict[Tuple[str, str], str] = {
         "`/resume <id>` acceptance and refusal rows. Values are the id the user "
         "typed and a state word."
     ),
-    ("interactive.py", "_print_session_head"): (
-        "The session banner: the artifact root path and the model label, both "
-        "built from the settings chain this process already resolved."
-    ),
     ("interactive.py", "print_resume_briefing"): (
         "The resume briefing. Every row comes from `runview.briefing_lines`, "
         "whose producers run every journal-derived string through `strip_ansi` "
@@ -642,9 +619,8 @@ DECLARED_RENDER_FUNCTIONS: Dict[Tuple[str, str], str] = {
         "filename and an error class name."
     ),
     ("interactive.py", "print_first_run"): (
-        "The first-run screen, which delegates to `onboarding.render_first_run`. "
-        "That renderer's producer is `cli.tui.NeoApp._print_first_run`, which "
-        "clips with `strip_ansi` before the transcript."
+        "The REPL first-run screen uses render_first_run, which escapes each "
+        "repository, model and log path field before emitting Rich markup."
     ),
     ("interactive.py", "run_interactive"): (
         "The REPL loop's own banner, prompt hint and quit rows. Values are the "
@@ -778,12 +754,24 @@ DECLARED_RENDER_FUNCTIONS: Dict[Tuple[str, str], str] = {
         "before a renderer sees it, and this command is the one caller the "
         "existing sanitiser pin already names."
     ),
+    ("main.py", "cmd_feature"): (
+        "Structured stdout. Every emitted receipt goes through shared "
+        "safe_json for recursive credential redaction and JSON escaping."
+    ),
     ("main.py", "cmd_memory_record"): (
         "`neo memory record` receipt: the number of rows ingested and the decision-store location. No decision body is printed on this path."
     ),
     ("main.py", "cmd_memory_decisions"): (
         "`neo memory query-decisions` receipt: a decision ID, a category and a "
         "one-line summary this CLI composed, not the stored rationale body."
+    ),
+    ("main.py", "cmd_memory_audit"): (
+        "Structured audit records are serialized through safe_json, which "
+        "redacts credentials recursively and escapes terminal controls."
+    ),
+    ("main.py", "cmd_memory_revoke"): (
+        "Structured revocation receipts are serialized through safe_json, "
+        "which redacts credentials recursively and escapes terminal controls."
     ),
     ("main.py", "cmd_memory_structure"): (
         "`neo memory query-structure` receipt: file and symbol COUNTS read from the code-graph index, never a source line."
@@ -1008,8 +996,7 @@ UNTRUSTED_RENDER_FUNCTIONS: Dict[Tuple[str, str], str] = {
     (
         "tui.py",
         "_print_splash",
-    ): "the TUI splash's wordmark, version and repository label",
-    ("tui.py", "_print_first_run"): "the TUI first-run screen",
+    ): "the TUI opening workspace and setup guidance",
     ("tui.py", "_set_status"): "the status chip's text",
     ("tui_components.py", "_bound_value"): "a bounded cell's value",
     ("tui_components.py", "fit_header"): "header segment values",

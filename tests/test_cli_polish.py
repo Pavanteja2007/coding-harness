@@ -204,8 +204,18 @@ class TestPaletteScale:
         assert not any("__pycache__" in f for f in files)
         assert t.scan_repo_files(tmp_path / "does-not-exist") == []
 
-    def test_entries_build_at_scale(self, tmp_path):
+    def test_entries_build_at_scale(self, tmp_path, monkeypatch):
+        import cli.interactive as iv
+
         app = self._big_app(tmp_path)
+        session_status = iv.session_status
+        classified_ids = []
+
+        def record_classification(log_root, task_id, recorded=""):
+            classified_ids.append(task_id)
+            return session_status(log_root, task_id, recorded)
+
+        monkeypatch.setattr(iv, "session_status", record_classification)
         t0 = time.monotonic()
         entries = app._palette_entries()
         build_s = time.monotonic() - t0
@@ -213,7 +223,9 @@ class TestPaletteScale:
         kinds = {e["kind"] for e in entries}
         assert kinds == {"command", "session", "file"}
         assert sum(1 for e in entries if e["kind"] == "file") > 500
-        assert sum(1 for e in entries if e["kind"] == "session") > 0
+        sessions = [e["value"] for e in entries if e["kind"] == "session"]
+        assert len(sessions) == 60
+        assert classified_ids == sessions
         assert build_s < 5.0, f"palette build too slow at scale: {build_s:.2f}s"
 
     async def test_palette_search_finds_needle_in_haystack(self, tmp_path, clean_hooks):
@@ -255,7 +267,7 @@ class TestPaletteScale:
             await pilot.press("escape")
             await pilot.pause()
 
-    async def test_palette_on_the_real_repo(self, tmp_path, clean_hooks):
+    async def test_palette_on_the_real_repo(self, tmp_path, clean_hooks, monkeypatch):
         """The round's 'test with real data, not a handful of toy
         entries' gate: open the palette against the ACTUAL project
         working tree (hundreds of real source files, real recorded
@@ -267,6 +279,8 @@ class TestPaletteScale:
 
         repo = Path(__file__).resolve().parents[1]  # the coding-harness root
         assert (repo / "cli" / "tui.py").is_file()
+        # Read the real tree without contending with an operator's workspace lock.
+        monkeypatch.setenv("NEO_HOME", str(tmp_path / "home"))
         app = t.NeoApp(
             repo=repo,
             log_root=tmp_path / "logs",
@@ -283,7 +297,7 @@ class TestPaletteScale:
         assert frag, "cli/tracelog.py should be in the real scan"
         async with app.run_test(size=(140, 40)) as pilot:
             await pilot.pause()
-            app.action_command_palette()
+            await pilot.press("ctrl+p")
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, t._PaletteScreen)

@@ -56,6 +56,7 @@ class VerificationResult:
     flaky: bool
     raw_output: str
     structured_feedback: List[Dict[str, Any]] = field(default_factory=list)
+    error: str = ""
 
 
 @dataclass

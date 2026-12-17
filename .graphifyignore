@@ -10,3 +10,5 @@ graphify-out/
 __pycache__/
 *.egg-info/
 .venv/
+# Do not duplicate the code graph with isolated branch exports/audit drivers.
+Temp/

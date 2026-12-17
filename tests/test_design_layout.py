@@ -302,7 +302,8 @@ async def test_every_declared_region_is_present_and_within_bounds(
         app._render_side(run)
         app._render_context(run)
         await pilot.pause()
-        spec = design.resolve_layout(*size, sidebar=mode)
+        assert not app.query_one("#neo-announce").display
+        spec = design.resolve_layout(*size, sidebar=mode, announcement_rows=0)
         assert spec.out_of_bounds() == (), "the authority placed a region off-screen"
         for name, widget_id in design.REGION_IDS.items():
             try:
@@ -435,27 +436,20 @@ def test_the_sidebar_mode_vocabulary_is_the_toggle_registrys() -> None:
 
 
 @pytest.mark.parametrize("size", [(100, 30), (120, 36), (200, 50)])
-def test_the_sidebar_width_is_42_and_the_content_width_is_the_declared_formula(
+def test_the_inspectors_preserve_a_majority_of_columns_for_the_transcript(
     size: tuple[int, int],
 ) -> None:
-    """Width 42, and the transcript gets exactly the declared remainder.
-
-    The prompt's formula is `width - (sidebar ? 42 : 0) - 4`. The context
-    rail is subtracted too, because the transcript does not overlap it and a
-    content width that ignored it would promise columns that are not on
-    screen. Both forms are asserted, so the difference is a stated decision
-    rather than an accident of the arithmetic.
-    """
+    """The transcript gets the remaining columns and stays the primary region."""
     spec = design.resolve_layout(*size, sidebar="show")
-    assert spec.sidebar_cols == 42
+    assert spec.sidebar_cols == 32
+    assert spec.region("transcript").width > size[0] / 2
     assert spec.content_cols == (
-        size[0] - (42 if spec.sidebar_shown else 0) - spec.context_cols - 4
+        size[0] - spec.sidebar_cols - spec.context_cols - 4
     )
     hidden = design.resolve_layout(*size, sidebar="hide")
     assert hidden.sidebar_cols == 0
     assert hidden.content_cols == size[0] - 0 - hidden.context_cols - 4
-    # The prompt's literal formula, on the pure function.
-    assert design.content_width(size[0], True) == size[0] - 42 - 4
+    assert design.content_width(size[0], True) == size[0] - 32 - 4
     assert design.content_width(size[0], False) == size[0] - 4
 
 
@@ -563,6 +557,7 @@ async def test_collapsing_a_section_persists_and_shows_a_triangle(
     """A collapsed section keeps its heading and loses its entries, and
     the state survives a restart."""
     app = _app(tmp_path, f"collapse-{size[0]}")
+    app._sidebar_mode = "show"
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         run = await _live_run(app)
@@ -794,6 +789,17 @@ async def test_density_measurably_changes_the_rows_on_screen(
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         run = await _live_run(app)
+        run.consume({
+            "kind": "diagnostics",
+            "data": {"items": [
+                {
+                    "path": f"src/module_{index}.py",
+                    "severity": "warning",
+                    "message": "unused import",
+                }
+                for index in range(8)
+            ]},
+        })
         app._render_side(run)
         app._render_context(run)
         await pilot.pause()

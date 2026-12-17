@@ -260,6 +260,23 @@ class TestTheCorpusIsRealInput:
         assert journey.frame_text(_Dead()) == ""
         assert journey.surface_text(_Dead(), "neo-body") == ""
 
+    def test_transcript_keeps_row_breaks_outside_the_viewport(self) -> None:
+        """A scrolled-out wrap must keep words separate in the step delta."""
+        from types import SimpleNamespace
+
+        from rich.segment import Segment
+        from rich.style import Style
+        from textual.strip import Strip
+
+        rows = [
+            Strip([Segment("the "), Segment("mean", Style(bold=True))]),
+            Strip([Segment("-> working in repo")]),
+        ]
+        app = SimpleNamespace(query_one=lambda _selector: SimpleNamespace(lines=rows))
+
+        plain = journey.transcript_plain(app)
+        assert journey._step_delta("", plain) == "the mean -> working in repo"
+
 
 # ---------------------------------------------------------------------------
 # 1. The real session
@@ -402,14 +419,7 @@ class TestTheRealSessionShowsThePersonWhatHappened:
         assert millis < 5000.0, f"cancel_to_idle_ms was {millis}ms on this host"
 
     def test_a_resume_actually_restarts_a_run(self) -> None:
-        """The resume must DISPATCH. What it must SHOW is a registered gap.
-
-        The dispatch is the claim this file can make without fixing a defect
-        in another terminal's file; the silence is registered in
-        `REGISTERED_SURFACE_GAPS` with an owner, and
-        `TestTheRegisteredSurfaceGapsAreHonest` keeps that registration tied
-        to what was actually observed.
-        """
+        """A resume dispatch also leaves an acknowledgement in the transcript."""
         transcript = scenario_drive("cancel_and_resume")
         dispatched = [row["kind"] for row in transcript["metrics"]["dispatched"]]
         assert "resume" in dispatched, (
@@ -418,10 +428,8 @@ class TestTheRealSessionShowsThePersonWhatHappened:
         resume = next(
             step for step in transcript["steps"] if step["expect"] == "resume"
         )
-        assert resume["grew"] is False, (
-            "the resume grew the transcript; if that is now correct, delete the "
-            "resume row from REGISTERED_SURFACE_GAPS and assert the growth here"
-        )
+        assert resume["grew"] is True
+        assert "Resuming journey-agent-001" in resume["delta"]
 
     def test_a_cancelled_run_publishes_no_terminal_result(self) -> None:
         """The journal shape a cancel must leave, and the reason it matters.
@@ -647,11 +655,8 @@ class TestWhatTheUserSeesIsSane:
 
         The last verdict a reader's eye lands on is the assertion, not the
         only one: the scrollback is the run's history and an earlier verified
-        run legitimately appears above it. A naive substring scan over the
-        WHOLE transcript is deliberately NOT used -- the wordmark's own tagline
-        ("verified, not vibed") and the control marker's name would both
-        match it, so a substring gate here would be measuring the harness's own
-        text rather than the product's claim about a run.
+        run legitimately appears above it. The control marker can also contain
+        a verdict word without describing a run outcome.
         """
         transcript = scenario_drive("unverified_is_not_success")
         step = transcript["steps"][-1]
@@ -893,13 +898,10 @@ class TestAVisualRegressionBecomesADiff:
         no diff, because a gate that reports changes nobody made is a gate
         people learn to ignore.
 
-        The three normalisations that make it hold were each found by this
-        failing, and each is anchored to something real rather than to a
-        convenience: box chrome is stripped because the card measures its own
-        columns against a rail that was still teardown; a space lost at a wrap
-        boundary is repaired from the FRAME, which is the rendered truth; and
-        a bounded settle gives the shell's own 0.125 s repaint timer a chance
-        to run before the step is captured.
+        The reader keeps rendered row boundaries, including rows above the
+        viewport. Box rules are stripped because their width can change while
+        the rail closes. A bounded settle gives the shell's repaint timer a
+        chance to run before the step is captured.
         """
         scenario = journey.scenario_map()["daily_session"]
         first = journey.run_scenario(scenario)
@@ -1072,12 +1074,7 @@ class TestAVisualRegressionBecomesADiff:
 
 
 class TestTheRegisteredSurfaceGapsAreHonest:
-    """The gate passes BECAUSE two defects are registered, not because they are fixed.
-
-    Each row names the symptom as measured, the file that owns it, and what a
-    fix looks like. These tests are what stop the register from rotting: it
-    must match what the drives OBSERVE, in both directions.
-    """
+    """Any registered gap must still match the mounted shell's observations."""
 
     def test_every_registered_gap_was_actually_observed(self) -> None:
         observed: set = set()
@@ -1094,10 +1091,6 @@ class TestTheRegisteredSurfaceGapsAreHonest:
         )
 
     def test_every_registered_gap_says_where_it_lives_and_how_to_fix_it(self) -> None:
-        assert journey.REGISTERED_SURFACE_GAPS, (
-            "the surface-gap register is empty; if nothing is open, delete it "
-            "and this test so nobody inherits a table of nothing"
-        )
         for gap in journey.REGISTERED_SURFACE_GAPS:
             for field_name in ("symptom", "why_it_matters", "owner", "fix"):
                 value = str(getattr(gap, field_name) or "").strip()
@@ -1151,21 +1144,17 @@ class TestTheRegisteredSurfaceGapsAreHonest:
                 f"{transcript['global_state_restore_failures']}"
             )
 
-    def test_a_step_reports_a_path_it_normalised_rather_than_a_raw_one(self) -> None:
-        """The receipts are diffed, and a temp path would make them un-diffable.
+    def test_receipts_keep_random_workspace_paths_out_of_the_diff(
+        self, tmp_path: Path
+    ) -> None:
+        """Check replacement directly and inspect the mounted shell's receipt."""
+        root = tmp_path / "neo-journey-fixture"
+        assert journey.normalise_paths(root.name, root) == "<root>"
+        assert str(root) not in journey.normalise_paths(str(root / "app.py"), root)
 
-        The shell's wordmark prints the repository and log roots, so an
-        un-normalised receipt differs between two runs of the same tree by
-        nothing but a random temp directory name. The receipt therefore says
-        it normalised, and the substitution is declared rather than silent.
-        """
         transcript = scenario_drive("daily_session")
         assert transcript["paths_normalised"] is True
         surfaces = transcript["metrics"]["surfaces"]
-        blob = json.dumps(surfaces)
-        assert "<root>" in blob or "<root>" in transcript["frame_text"], (
-            "nothing was actually normalised; the receipt claims otherwise"
-        )
         for value in (transcript["frame_text"], *surfaces.values()):
             assert "neo-journey-" not in value, (
                 "a random temp-root name survived into a receipt:\n" + str(value)[:400]

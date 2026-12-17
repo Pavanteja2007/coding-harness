@@ -36,6 +36,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
@@ -2646,7 +2647,6 @@ _INDEX_LOCK_WAIT_S = 2.0
 _INDEX_LOCK_STALE_S = 30.0
 #: Above this requested row count, projection is not worth deferring.
 _INDEX_LAZY_LIMIT = 500
-_UPDATED_AT = _INDEX_FIELDS.index("updated_at")
 
 
 def _index_dir() -> Path:
@@ -2919,17 +2919,28 @@ def _read_index_snapshot() -> Tuple[List[Any], int]:
     """
     path = _index_snapshot_path()
     try:
-        payload = json.loads(path.read_bytes())
+        stat = path.stat()
+        return _decode_index_snapshot(
+            path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        )
     except (OSError, UnicodeError, ValueError):
         return [], 0
+
+
+@lru_cache(maxsize=4)
+def _decode_index_snapshot(
+    path: Path, _inode: int, _size: int, _mtime: int, _ctime: int
+) -> Tuple[List[Any], int]:
+    """Read a snapshot keyed to the file generation observed by its caller."""
+    payload = json.loads(path.read_bytes())
     if not isinstance(payload, Mapping):
         return [], 0
-    if int(payload.get("schema_version") or 0) != _INDEX_SCHEMA_VERSION:
-        return [], 0
     try:
+        if int(payload.get("schema_version") or 0) != _INDEX_SCHEMA_VERSION:
+            return [], 0
         offset = int(payload.get("journal_bytes") or 0)
     except (TypeError, ValueError):
-        offset = 0
+        return [], 0
     rows = payload.get("rows")
     if not isinstance(rows, list):
         return [], offset
@@ -2987,8 +2998,7 @@ def _read_index_journal_tail(offset: int = 0) -> List[Any]:
             item = json.loads(line)
         except ValueError:
             continue
-        for candidate in item if isinstance(item, list) else [item]:
-            rows.append(_unwrap_singleton_row(candidate))
+        rows.append(_unwrap_singleton_row(item))
     return rows
 
 
@@ -3013,10 +3023,8 @@ def _merge_index_rows(rows: List[Mapping[str, Any]]) -> List[Dict[str, Any]]:
     anonymous: List[Tuple[float, int, Dict[str, Any]]] = []
     width = len(_INDEX_FIELDS)
     for position, row in enumerate(rows):
-        if isinstance(row, dict):
-            record: Optional[Dict[str, Any]] = row
-        elif type(row) is list and len(row) == width:
-            record = dict(zip(_INDEX_FIELDS, row, strict=False))
+        if type(row) is list and len(row) == width:
+            record: Optional[Dict[str, Any]] = dict(zip(_INDEX_FIELDS, row, strict=False))
         else:
             record = _row_to_record(row)
         if record is None:
@@ -3075,6 +3083,7 @@ def index_records(
     if (
         limit is not None
         and 0 <= limit <= _INDEX_LAZY_LIMIT
+        and not tail
         and wanted_repo is None
         and wanted_root is None
         and not query_text
@@ -3083,19 +3092,9 @@ def index_records(
         # Bounded listing (what every surface actually renders): order and
         # cut the RAW arrays first, then project only the rows returned.
         # At 5,000 sessions that is ~15ms instead of ~40ms.
-        ordered = sorted(
-            (*rows, *tail),
-            key=lambda item: (
-                item[_UPDATED_AT]
-                if type(item) is list and len(item) > _UPDATED_AT
-                else 0,
-                item[0] if type(item) is list and item else "",
-            ),
-            reverse=True,
-        )
         width = len(_INDEX_FIELDS)
         out: List[Dict[str, Any]] = []
-        for raw in ordered[:limit]:
+        for raw in rows[:limit]:
             record = (
                 dict(zip(_INDEX_FIELDS, raw, strict=False))
                 if type(raw) is list and len(raw) == width
@@ -3216,39 +3215,45 @@ def index_compact(max_records: int = _INDEX_ROW_LIMIT) -> Dict[str, Any]:
     id, so an interrupted compaction re-reads the same rows rather than
     losing them. Returns a receipt; never raises.
     """
-    rows = index_records()
-    kept = rows[: max(0, int(max_records))]
+    kept: List[Dict[str, Any]] = []
     try:
-        directory = _index_dir()
-        directory.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "schema_version": _INDEX_SCHEMA_VERSION,
-            "fields": list(_INDEX_FIELDS),
-            "rows": [_index_row(row) for row in kept],
-            "compacted_at": time.time(),
-            "dropped": max(0, len(rows) - len(kept)),
-            "journal_bytes": 0,
-        }
-        _atomic_write_bytes(
-            _index_snapshot_path(),
-            json.dumps(
-                payload, ensure_ascii=False, separators=(",", ":"), default=str
-            ).encode("utf-8"),
-        )
         with _index_write_lock() as acquired:
-            if acquired:
-                path = _index_journal_path()
-                if path.exists():
-                    with path.open("w", encoding="utf-8"):
-                        pass
+            if not acquired:
+                return {"ok": False, "error": "session index is busy", "rows": 0}
+            rows = index_records()
+            kept = rows[: max(0, int(max_records))]
+            dropped = len(rows) - len(kept)
+            _rewrite_index(kept, dropped=dropped)
         return {
             "ok": True,
             "rows": len(kept),
-            "dropped": payload["dropped"],
+            "dropped": dropped,
             "path": str(_index_snapshot_path()),
         }
     except (OSError, TypeError, ValueError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "rows": len(kept)}
+
+
+def _rewrite_index(rows: List[Dict[str, Any]], *, dropped: int = 0) -> None:
+    """Replace the snapshot and clear the consumed journal under the write lock."""
+    payload = {
+        "schema_version": _INDEX_SCHEMA_VERSION,
+        "fields": list(_INDEX_FIELDS),
+        "rows": [_index_row(row) for row in rows],
+        "compacted_at": time.time(),
+        "dropped": dropped,
+        "journal_bytes": 0,
+    }
+    _atomic_write_bytes(
+        _index_snapshot_path(),
+        json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8"),
+    )
+    path = _index_journal_path()
+    if path.exists():
+        with path.open("w", encoding="utf-8"):
+            pass
 
 
 def index_stats() -> Dict[str, Any]:
@@ -3479,35 +3484,17 @@ def index_remove(session_id: str) -> bool:
     target = str(session_id or "").strip()
     if not target:
         return False
-    rows = [
-        row
-        for row in index_records()
-        if str(row.get("session_id") or "") != target
-        and str(row.get("task_id") or "") != target
-    ]
     try:
-        directory = _index_dir()
-        directory.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "schema_version": _INDEX_SCHEMA_VERSION,
-            "fields": list(_INDEX_FIELDS),
-            "rows": [_index_row(row) for row in rows],
-            "compacted_at": time.time(),
-            "dropped": 0,
-            "journal_bytes": 0,
-        }
-        _atomic_write_bytes(
-            _index_snapshot_path(),
-            json.dumps(
-                payload, ensure_ascii=False, separators=(",", ":"), default=str
-            ).encode("utf-8"),
-        )
         with _index_write_lock() as acquired:
-            if acquired:
-                path = _index_journal_path()
-                if path.exists():
-                    with path.open("w", encoding="utf-8"):
-                        pass
+            if not acquired:
+                return False
+            rows = [
+                row
+                for row in index_records()
+                if str(row.get("session_id") or "") != target
+                and str(row.get("task_id") or "") != target
+            ]
+            _rewrite_index(rows)
         return True
     except (OSError, TypeError, ValueError):
         return False

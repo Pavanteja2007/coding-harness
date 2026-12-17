@@ -204,6 +204,38 @@ def test_memory_record_and_query(home, capsys):
     assert "prefer diff-based edits" in out
 
 
+def test_memory_audit_and_revocation_use_the_selected_repository(tmp_path, monkeypatch, capsys):
+    from memory.decision_store import DecisionStore
+
+    db = tmp_path / "decisions.db"
+    monkeypatch.setenv("HARNESS_DECISIONS_DB", str(db))
+    repo = str(tmp_path / "repo")
+    other = str(tmp_path / "other")
+    with DecisionStore(str(db)) as store:
+        decision = store.record("Use pytest for validation", repo_path=repo)
+        foreign = store.record("Foreign repository convention", repo_path=other)
+    audit = ["memory", "audit", "--repo", repo]
+    revoke = ["memory", "revoke", str(decision), "--reason", "obsolete instruction"]
+
+    assert main(audit) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert [row["id"] for row in listing["rows"]] == [decision]
+    assert listing["rows"][0]["provenance_missing"]
+    assert main([*revoke, "--repo", other]) == 1
+    assert not json.loads(capsys.readouterr().out)["ok"]
+    assert main([*revoke, "--repo", repo]) == 0
+    assert json.loads(capsys.readouterr().out)["revoked"]
+    assert main([*revoke, "--repo", repo]) == 0
+    assert json.loads(capsys.readouterr().out)["already"]
+    assert main(audit) == 0
+    listing = json.loads(capsys.readouterr().out)
+    assert listing["revoked"] == 1
+    assert listing["rows"][0]["revoked_reason"] == "obsolete instruction"
+    with DecisionStore(str(db)) as store:
+        assert store.search("", repo_path=repo) == []
+        assert [row.id for row in store.search("", repo_path=other)] == [foreign]
+
+
 def test_memory_ingest(home, logs_root, capsys):
     d = logs_root / "task-i"
     d.mkdir(parents=True)

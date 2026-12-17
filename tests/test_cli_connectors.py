@@ -292,7 +292,9 @@ def test_duplicate_plugin_labels_keep_winning_source(tmp_path):
         (source / "commands").mkdir(parents=True)
         (source / "commands" / "run.md").write_text("run", encoding="utf-8")
         (source / "plugin.json").write_text(
-            json.dumps({"name": name, "mcp_servers": {"shared": command}}),
+            json.dumps(
+                {"name": name, "version": "1.0.0", "mcp_servers": {"shared": command}}
+            ),
             encoding="utf-8",
         )
         plugins_mod.install_from_local(str(source))

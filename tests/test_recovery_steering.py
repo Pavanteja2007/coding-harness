@@ -1045,7 +1045,7 @@ def test_loop_guard_stops_the_agent_loop_too(tmp_path):
     assert guards[0]["data"]["repeats"] == 3
     stats = [e for e in events if e.get("kind") == "recovery_stats"]
     assert stats, "no recovery_stats receipt was emitted"
-    assert "loop_detected" in stats[-1]["data"]["policy"]["by_kind"]
+    assert "loop_detected" in stats[-1]["data"]["reflection"]["by_kind"]
 
 
 def _read_trace(path: Any) -> List[Dict[str, Any]]:
@@ -1692,13 +1692,14 @@ def test_command_paths_extraction_is_defensive():
 def test_the_verifier_contract_is_untouched_by_recovery():
     """Ceiling invariant: recovery may change the loop's NEXT move, never what
     counts as success."""
+    import inspect
+
+    from shared.verification import verification_is_clean
+
     source = (REPO_ROOT / "harness" / "core.py").read_text(encoding="utf-8")
-    # The success mint is still keyed on the verifier's own three-way
-    # evidence, and the recovery machinery is nowhere in that condition.
-    mint = source.index("if (\n            final_v.target_test_passed")
-    window = source[mint : mint + 400]
-    assert "final_v.regression_passed" in window
-    assert "not final_v.flaky" in window
+    assert "if verification_is_clean(final_v):" in source
+    window = inspect.getsource(verification_is_clean)
+    assert all(key in window for key in ("target_passed", "regression_passed", "flaky"))
     for leak in ("_recovery", "recovery_policy", "model_recovery"):
         assert leak not in window, f"{leak} leaked into the success mint"
     # tool_errors must not import a verifier, and must not name a completion

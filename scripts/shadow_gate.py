@@ -48,7 +48,9 @@ GATE_SCHEMA = "neo.ceiling.gate/1"
 REPORT_SCHEMA = "neo.ceiling.report/1"
 
 ARMS: Tuple[str, ...] = ("legacy", "kernel")
-DEFAULT_ARM_STRATEGY = {"legacy": "legacy_agent", "kernel": "daily"}
+# The historical arm label remains CLI-compatible; its actual engine is now
+# the registered contained adapter, not the removed legacy implementation.
+DEFAULT_ARM_STRATEGY = {"legacy": "agent_step", "kernel": "daily"}
 
 #: Configuration profiles. The verdict is derived from ``default`` (what the
 #: product actually ships). ``comparison`` narrows ONE documented config key so

@@ -1,4 +1,39 @@
+## Fresh upstream execution receipts (2026-11-17)
+
+Initial pinned/default-profile Docker comparison: agent_step 10/10, daily 8/10.
+Both daily failures were Bottle edits refused by the source secret scanner.
+After the AST-reference and real-ripgrep repairs, a separate daily-only run
+passed all 10/10 tasks. All runs retained the reference clones unchanged.
+Reports: logs/engine-integration-2026-11-17/shadow-pinned-report.json and
+shadow-followup-report.json. No live provider/model-quality or cutover claim.
+The earlier cached-clone attempt stayed blocked. Keep all three reports.
+
+## Engine comparison migration (2026-11-17)
+
+shadow_gate.py retains historical arm label legacy for CLI/report compatibility;
+its actual engine is agent_step, and arm_strategies records that provenance.
+Kernel arm remains daily. The retired loop cannot be selected by the gate.
+Existing gate unit tests pass in the 205-test integration selection.
+The real-Docker pinned-repository run and fixture matrix receipts are recorded
+in docs/current-status-and-plan.md; neither uses a live provider.
+
+Not yet implemented: new live-provider quality/routing evidence or release cutover.
+Do not substitute an unpinned cached clone for a manifest revision: the first
+shadow attempt correctly blocked on mismatched local clones. Fresh isolated
+pinned checkouts were prepared without modifying that cache.
+
 # Release and installer verification
+
+## Checkout inventory (2026-11-17)
+
+`python -m scripts.checkout_audit --out logs/<task>/inventory.json` inventories
+source without importing it: package counts, syntax errors, UTF-8 BOMs,
+unresolved absolute local module imports, absent contract file references.
+Optional imports/history are review candidates, not proven runtime failures.
+Relative imports/exported-symbol validation are not implemented; this is not
+a phase-completion gate. `tests/test_checkout_audit.py`: 2 passed, including
+non-execution and separate BOM/parse-failure cases. No dependency is stubbed.
+Full branch comparison, repairs and next work: `docs/current-status-and-plan.md`.
 
 ## 2026-09-25 packaging blocker closure
 

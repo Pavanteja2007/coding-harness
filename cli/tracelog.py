@@ -47,6 +47,23 @@ from cli.runview import (
 )
 from cli.ui import strip_ansi
 
+# These receipts feed run projections or diagnostics. The full journal
+# keeps them available, with their inputs, for inspection.
+_JOURNAL_ONLY_EVENTS = frozenset(
+    {
+        "capability_surface",
+        "completion_decision",
+        "context_budget",
+        "context_compiled",
+        "execution_backend_ready",
+        "knowledge_bound",
+        "skill_model_content",
+        "tool_concurrency",
+        "tool_fanout",
+        "turn_recorded",
+    }
+)
+
 # ---------------------------------------------------------------------------
 # Entry model — one actionable step in the feed
 # ---------------------------------------------------------------------------
@@ -69,6 +86,7 @@ class FeedEntry:
         "category",
         "detail",
         "detail_title",
+        "event_kind",
         "index",
         "run_id",
         "sequence",
@@ -94,6 +112,7 @@ class FeedEntry:
         self.category = category
         self.detail = strip_ansi(detail)
         self.detail_title = strip_ansi(detail_title)
+        self.event_kind = ""
         self.index = index
         self.call_id = str(call_id or "")
         self.sequence = int(sequence or 0)
@@ -709,13 +728,12 @@ class FeedBuilder:
         try:
             if handler is not None and callable(handler):
                 produced = list(handler(data) or [])
-            elif kind == "tool_call":
-                produced = self._on_tool_call(data)
-            elif kind == "model_response":
-                produced = self._on_model_response(data)
+            elif kind in _JOURNAL_ONLY_EVENTS:
+                produced = []
             else:
                 produced = [self._unknown_entry(kind, data)]
             for entry in produced:
+                entry.event_kind = kind
                 entry.sequence = int(identity.get("sequence") or 0)
                 entry.session_id = str(identity.get("session_id") or "")
                 entry.run_id = str(identity.get("run_id") or "")
@@ -762,6 +780,27 @@ class FeedBuilder:
                     json.dumps(data, ensure_ascii=False, default=str), _MAX_DETAIL
                 ),
                 detail_title="run_started",
+            )
+        ]
+
+    def _on_knowledge_close(self, data: Dict[str, Any]) -> List[FeedEntry]:
+        warnings = data.get("warnings")
+        if not warnings:
+            return []
+        return [
+            FeedEntry("Session memory reported a warning", "info", detail=str(warnings))
+        ]
+
+    def _on_plan_research(self, data: Dict[str, Any]) -> List[FeedEntry]:
+        if not data.get("enabled"):
+            return []
+        return [
+            FeedEntry(
+                "Plan research finished",
+                "reason",
+                detail=_clip(
+                    json.dumps(data, ensure_ascii=False, default=str), _MAX_DETAIL
+                ),
             )
         ]
 
@@ -922,7 +961,9 @@ class FeedBuilder:
             str(data.get("content") or data.get("text") or data.get("message") or "")
         )
         tool_calls = data.get("tool_calls")
-        if step.startswith("agent-") and _looks_like_agent_tool_call(content):
+        if (step.startswith("agent-") or content.lstrip().startswith("{")) and (
+            _looks_like_agent_tool_call(content)
+        ):
             return []
         if isinstance(tool_calls, list) and tool_calls and not content:
             return []
@@ -1164,7 +1205,7 @@ class FeedBuilder:
     def _on_permission_decision(self, data: Dict[str, Any]) -> List[FeedEntry]:
         action = str(data.get("action") or data.get("decision") or "ask")
         scope = str(data.get("scope") or "once")
-        return [FeedEntry(f"permission {action} ({scope})", "lifecycle")]
+        return [FeedEntry(f"permission {action} ({scope})", "lifecycle", detail=action)]
 
     def _on_approval_denied(self, data: Dict[str, Any]) -> List[FeedEntry]:
         reason = str(data.get("reason") or data.get("error") or "approval denied")
@@ -1199,35 +1240,46 @@ class FeedBuilder:
     def _on_cancellation_requested(self, data: Dict[str, Any]) -> List[FeedEntry]:
         return [FeedEntry("cancellation requested", "lifecycle")]
 
+    def _on_verify_skipped(self, data: Dict[str, Any]) -> List[FeedEntry]:
+        reason = _clip(str(data.get("reason") or ""), _MAX_DETAIL)
+        return [FeedEntry("verification skipped", "verify", detail=reason)]
+
     def _on_verify(self, data: Dict[str, Any]) -> List[FeedEntry]:
         target = _evidence_true(
             data.get("target_passed", data.get("target_test_passed"))
         )
         regression = _evidence_true(data.get("regression_passed"))
         flaky = _evidence_true(data.get("flaky"))
+        error = str(data.get("error") or "")
         self._latest_verification = {
             "target_passed": target,
             "regression_passed": regression,
             "flaky": flaky,
+            "error": error,
         }
-        sid = data.get("step_id", "?")
-        if target and regression and not flaky:
-            label = f"checkpoint passed (step {sid}) — target + suite green"
-            category = "verify"
-        elif target and not regression:
-            label = f"checkpoint (step {sid}): target passed but the suite regressed"
-            category = "verify"
+        sid = data.get("step_id")
+        subject = "verification" if sid is None else f"checkpoint (step {sid})"
+        if error:
+            label = f"{subject} could not finish"
         elif flaky:
-            label = f"checkpoint (step {sid}): the target test is FLAKY"
-            category = "verify"
+            label = f"{subject}: the target test is FLAKY"
+        elif target and regression:
+            label = (
+                "Target and regression tests passed"
+                if sid is None
+                else f"checkpoint passed (step {sid}) — target + suite green"
+            )
+        elif target:
+            label = f"{subject}: target passed but the suite regressed"
         else:
-            label = f"checkpoint (step {sid}): target still failing"
-            category = "verify"
+            label = f"{subject}: target still failing"
         return [
             FeedEntry(
                 label,
-                category,
-                detail=_clip(str(data.get("raw") or ""), _MAX_DETAIL),
+                "verify",
+                detail=_clip(
+                    str(data.get("raw") or data.get("raw_output") or error), _MAX_DETAIL
+                ),
                 detail_title="verify output",
             )
         ]

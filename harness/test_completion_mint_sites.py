@@ -25,10 +25,10 @@ between sites changes the answer.
 
 ## The finding this file does not hide
 
-`MINT_SITES_EXPECTED` is **4**, and `phases/DOCTRINE.md` §2 says the value is
+`MINT_SITES_EXPECTED` is **3**, and `phases/DOCTRINE.md` §2 says the value is
 minted at *exactly one place*. That gap is the round's P0 finding, and it is
-asserted here rather than described in a comment: a FIFTH mint site fails this
-file immediately, and a fix that collapses four into one fails it too — forcing
+asserted here rather than described in a comment: a FOURTH mint site fails this
+file immediately, and a fix that collapses three into one fails it too — forcing
 the constant to be moved in the same change, which is the only moment the
 collapse gets reviewed on purpose. This file deliberately does not assert the
 count is one, because doing so would mean either editing a mint condition
@@ -57,20 +57,17 @@ DOCUMENTATION = "documentation"
 
 #: The observed mint count. See the module docstring: this is > 1 and that is
 #: the reported P0 finding, not a licence.
-MINT_SITES_EXPECTED = 3
+MINT_SITES_EXPECTED = 1
 
-#: The four files that currently DECIDE the value, pinned by name. A count is a
+#: The three files that currently DECIDE the value, pinned by name. A count is a
 #: weaker statement than a set: a fifth site in a new module while one of these
 #: stopped minting would hold the count and fail nothing.
-EXPECTED_MINT_FILES: Set[str] = {
-    "agent_kernel/completion.py",
-    "agent_kernel/verified.py",
-    "agent_loop_step.py",
-}
+EXPECTED_MINT_FILES: Set[str] = {"../shared/verification.py"}
 
 #: Files allowed to construct a terminal status at all. A new status-deciding
 #: module must be added here on purpose, before anyone classifies it.
 STATUS_DECIDING_FILES: Set[str] = {
+    "../shared/verification.py",
     "agent_kernel/completion.py",
     "agent_kernel/verified.py",
     "agent_loop_step.py",
@@ -96,12 +93,18 @@ class Occurrence:
 
 
 def _harness_sources() -> List[Path]:
+    """Audit production harness sources and the shared verification authority."""
     return sorted(
-        path
-        for path in HARNESS_ROOT.rglob("*.py")
-        if "__pycache__" not in path.parts
-        and "_stubs" not in path.parts
-        and not path.name.startswith("test_")
+        [
+            *[
+                path
+                for path in HARNESS_ROOT.rglob("*.py")
+                if "__pycache__" not in path.parts
+                and "_stubs" not in path.parts
+                and not path.name.startswith("test_")
+            ],
+            HARNESS_ROOT.parent / "shared" / "verification.py",
+        ]
     )
 
 
@@ -232,7 +235,11 @@ def enumerate_occurrences() -> List[Occurrence]:
         tree = ast.parse(source)
         parents = _parents(tree)
         docs = _docstring_nodes(tree)
-        relative = path.relative_to(HARNESS_ROOT).as_posix()
+        relative = (
+            "../shared/verification.py"
+            if path.parent.name == "shared"
+            else path.relative_to(HARNESS_ROOT).as_posix()
+        )
         lines = source.splitlines()
 
         for node in ast.walk(tree):
@@ -347,7 +354,11 @@ def test_no_module_outside_the_declared_set_decides_a_status() -> None:
     """
     deciding = set()
     for path in _harness_sources():
-        relative = path.relative_to(HARNESS_ROOT).as_posix()
+        relative = (
+            "../shared/verification.py"
+            if path.parent.name == "shared"
+            else path.relative_to(HARNESS_ROOT).as_posix()
+        )
         if relative not in STATUS_DECIDING_FILES:
             continue
         if any(o.file == relative for o in MINTS):

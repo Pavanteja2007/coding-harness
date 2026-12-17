@@ -31,7 +31,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -118,8 +117,13 @@ async def _drive() -> Dict[str, Any]:
 
     width, height = VIEWPORT
     app = tui_module.NeoApp(
-        repo=repo, log_root=logs, state={"repo": str(repo)}, file_config={}
+        repo=repo,
+        log_root=logs,
+        state={"repo": str(repo)},
+        file_config={},
+        theme_depth="truecolor",
     )
+    app._sidebar_mode = "show"
     captured: Dict[str, Any] = {"states": {}, "sweep": [], "agreements": {}}
 
     async with app.run_test(size=VIEWPORT) as pilot:
@@ -140,6 +144,8 @@ async def _drive() -> Dict[str, Any]:
             captured["states"][state] = {
                 "svg": app.export_screenshot(),
                 "surfaces": components.live_surfaces(app),
+                "statusline_rows": app.screen_stack[0].query_one("#neo-statusline").region.height,
+                "announcement_rows": app.screen_stack[0].query_one("#neo-announce").region.height,
                 "all_surfaces": {
                     name: components.surface_text(app, widget)
                     for name, widget in components.ALL_SURFACE_WIDGET_IDS.items()
@@ -221,6 +227,11 @@ async def _drive() -> Dict[str, Any]:
         await pilot.pause()
         await capture("help")
 
+        app._sidebar_mode = design.DEFAULT_SIDEBAR_MODE
+        app._apply_responsive_layout(width, height)
+        app._render_side(run)
+        app._render_context(run)
+        await pilot.pause()
         captured["agreements"]["base"] = components.agreement_report(app, width, height)
         for target in RESIZE_SWEEP:
             await pilot.resize_terminal(target, height)
@@ -269,15 +280,11 @@ async def _drive() -> Dict[str, Any]:
 @pytest.fixture(scope="module")
 def receipts() -> Dict[str, Any]:
     """The eight rendered receipts and the resize sweep, captured once."""
-    previous_home = os.environ.get("NEO_HOME")
-    os.environ["NEO_HOME"] = tempfile.mkdtemp(prefix="neo-aesthetic-home-")
-    try:
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("NEO_HOME", tempfile.mkdtemp(prefix="neo-aesthetic-home-"))
+        env.delenv("NO_COLOR", raising=False)
+        env.delenv("NEO_NO_COLOR", raising=False)
         return asyncio.run(_drive())
-    finally:
-        if previous_home is None:
-            os.environ.pop("NEO_HOME", None)
-        else:
-            os.environ["NEO_HOME"] = previous_home
 
 
 @pytest.fixture(scope="module")
@@ -285,7 +292,12 @@ def frames(receipts: Dict[str, Any]) -> Dict[str, design.FrameAudit]:
     """One `FrameAudit` per state -- the six properties, measured."""
     out: Dict[str, design.FrameAudit] = {}
     for state, captured in receipts["states"].items():
-        spec = design.resolve_layout(*VIEWPORT, sidebar=design.DEFAULT_SIDEBAR_MODE)
+        spec = design.resolve_layout(
+            *VIEWPORT,
+            sidebar="show",
+            statusline_rows=captured["statusline_rows"],
+            announcement_rows=captured["announcement_rows"],
+        )
         out[state] = design.audit_frame(
             state,
             captured["svg"],
@@ -879,19 +891,16 @@ def test_no_rendered_receipt_contains_an_untokened_colour(frames) -> None:
         )
 
 
-def test_the_palette_has_no_warm_grey_and_no_orange(report: Dict[str, Any]) -> None:
-    """The machine-checkable form of "no warm greys, no orange".
+def test_the_palette_reserves_amber_and_keeps_neutrals_cool(report: Dict[str, Any]) -> None:
+    """Cool neutral surfaces and a limited set of amber roles.
 
     Two rules over every palette the token system can resolve -- the
     default, the high-contrast profile, and both capability fallbacks,
     because a colour that only appears at 16 colours is still a colour
     somebody sees:
 
-    * a NEUTRAL token may not carry any meaningful saturation, so a warm
-      grey is unrepresentable; and
-    * no token may sit in the orange hue band unless it is a declared
-      OUTCOME token, because semantic amber is the warning colour and the
-      crimson accent is the only brand hue.
+    * tinted neutrals stay inside the cool slate and violet range, and
+    * amber is reserved for actions, focus, and warning or approval.
     """
     hues = report["hues"]
     assert hues["checked"] >= 29 * 4, hues
@@ -899,7 +908,9 @@ def test_the_palette_has_no_warm_grey_and_no_orange(report: Dict[str, Any]) -> N
     assert design.NEUTRAL_MAX_SATURATION <= 0.05
     low, high = design.ORANGE_HUE_BAND
     assert 0.0 < low < high < 0.5, "the orange band must be a real hue range"
-    assert set(design.ORANGE_EXEMPT_TOKENS) == {"warning", "approval"}
+    assert set(design.ORANGE_EXEMPT_TOKENS) == {
+        "warning", "approval", "accent_text", "focus",
+    }
 
 
 # ---------------------------------------------------------------------------

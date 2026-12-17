@@ -2207,7 +2207,9 @@ def review_untrusted_source(
     # digest are computed from the RAW text above: an attacker who controls the
     # content must not be able to influence detection by writing something our
     # defanger treats specially.
-    bounded, truncated = _bound_text(redact_text(defang_untrusted_delimiters(raw)), limit)
+    bounded, truncated = _bound_text(
+        redact_text(defang_untrusted_delimiters(raw)), limit
+    )
     text_out = QUARANTINED_TEXT if stopped else bounded
     return UntrustedReview(
         source=label,
@@ -2485,28 +2487,30 @@ REPOSITORY_INSTRUCTION_ESCALATION = "quarantine"
 REPOSITORY_INSTRUCTION_ESCALATION_AT = "high"
 
 
+def _source_policy(
+    config: Optional[Mapping[str, Any]], source: str, defaults: Mapping[str, str]
+) -> UntrustedPolicy:
+    """Apply explicit overrides through the common fail-closed parser."""
+    active = UntrustedPolicy.from_config(config)
+    raw = dict(config or {}).get("untrusted_source_modes")
+    modes = dict(defaults)
+    if isinstance(raw, Mapping):
+        labels = {_as_text(key).strip().casefold() for key in raw}
+        overridden = source in labels or "*" in labels
+    else:
+        overridden = raw is not None
+    if overridden:
+        modes[source] = active.mode_for(source)
+    return UntrustedPolicy(modes=modes, max_chars=active.max_chars)
+
+
 def issue_text_policy(config: Optional[Mapping[str, Any]] = None) -> UntrustedPolicy:
     """Return the policy for an issue body, overridable from ``Task.config``.
 
     ``untrusted_source_modes`` is honoured first, exactly as for every other
     source, so an operator who pinned the generic fail-closed default gets it.
     """
-    modes = dict(ISSUE_TEXT_MODES)
-    raw = dict(config or {}).get("untrusted_source_modes")
-    if isinstance(raw, str):
-        modes = {"issue": raw.strip().casefold() or "flag", "*": "block"}
-    elif isinstance(raw, Mapping):
-        for key, value in raw.items():
-            label = _as_text(key).strip().casefold()
-            mode = _as_text(value).strip().casefold()
-            if label == "issue" and mode in _UNTRUSTED_MODES:
-                modes["issue"] = mode
-    return UntrustedPolicy(
-        modes=modes,
-        max_chars=int(
-            (config or {}).get("untrusted_source_max_chars", DEFAULT_UNTRUSTED_MAX_CHARS)
-        ),
-    )
+    return _source_policy(config, "issue", ISSUE_TEXT_MODES)
 
 
 def repository_instruction_policy(
@@ -2520,24 +2524,8 @@ def repository_instruction_policy(
     repository ships -- and a caller should be able to pin one without the
     other.
     """
-    modes = dict(REPOSITORY_INSTRUCTION_MODES)
-    raw = dict(config or {}).get("untrusted_source_modes")
-    if isinstance(raw, str):
-        modes = {
-            "repository_instructions": raw.strip().casefold() or "flag",
-            "*": "block",
-        }
-    elif isinstance(raw, Mapping):
-        for key, value in raw.items():
-            label = _as_text(key).strip().casefold()
-            mode = _as_text(value).strip().casefold()
-            if label == "repository_instructions" and mode in _UNTRUSTED_MODES:
-                modes["repository_instructions"] = mode
-    return UntrustedPolicy(
-        modes=modes,
-        max_chars=int(
-            (config or {}).get("untrusted_source_max_chars", DEFAULT_UNTRUSTED_MAX_CHARS)
-        ),
+    return _source_policy(
+        config, "repository_instructions", REPOSITORY_INSTRUCTION_MODES
     )
 
 
@@ -2572,7 +2560,7 @@ def review_issue_text(
     transcript renderer choose its own framing without re-reviewing.
     """
     active = policy if policy is not None else issue_text_policy(config)
-    return review_untrusted_source(
+    review = review_untrusted_source(
         issue_text,
         source="issue",
         mode=mode,
@@ -2580,6 +2568,15 @@ def review_issue_text(
         max_chars=max_chars,
         escalate=ISSUE_TEXT_ESCALATION,
         escalate_at=ISSUE_TEXT_ESCALATION_AT,
+    )
+    # Task.issue_trust_receipt promises a payload-free trace record. Keep
+    # categories and severity, but do not copy issue excerpts into receipts.
+    return dataclasses.replace(
+        review,
+        findings=tuple(
+            {key: value for key, value in finding.items() if key != "evidence"}
+            for finding in review.findings
+        ),
     )
 
 
@@ -2598,9 +2595,7 @@ def review_repository_instruction_text(
     repository-controlled data too, so it is redacted, and it is never used to
     make a decision.
     """
-    active = (
-        policy if policy is not None else repository_instruction_policy(config)
-    )
+    active = policy if policy is not None else repository_instruction_policy(config)
     return review_untrusted_source(
         text,
         source="repository_instructions",
@@ -2868,7 +2863,9 @@ def trust_repository(
     path = repository_instructions_trust_path(home)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(document, indent=2, sort_keys=True), encoding="utf-8")
+        path.write_text(
+            json.dumps(document, indent=2, sort_keys=True), encoding="utf-8"
+        )
     except OSError as exc:
         return {
             "ok": False,
@@ -2924,9 +2921,7 @@ def review_repository_instructions(
     its own record, so "there was no instruction file" and "the instruction
     file could not be read" stay distinguishable.
     """
-    active = (
-        policy if policy is not None else repository_instruction_policy(config)
-    )
+    active = policy if policy is not None else repository_instruction_policy(config)
     candidates = list(_instruction_candidates(repo_root))
     for extra in extra_paths or ():
         try:

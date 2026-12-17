@@ -26,7 +26,8 @@ def test_get_config_merges_defaults_and_overrides():
     assert "custom_key" not in DEFAULTS
 
 
-def test_get_config_handles_none():
+def test_get_config_handles_none(monkeypatch):
+    monkeypatch.delenv("NEO_EFFORT", raising=False)
     merged = get_config(None)  # type: ignore[arg-type]
     assert merged == dict(DEFAULTS)
 

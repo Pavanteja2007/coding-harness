@@ -153,7 +153,6 @@ from cli.tui_components import (
 # Constants
 # ---------------------------------------------------------------------------
 
-_COMPOSER_PLACEHOLDER = "Ask, change, run, or debug this repo"
 _CSS_THEME_PREFIX = ""
 #: The layout authority is `cli/design.py`. The old
 #: `_SIDEBAR_BREAKPOINT = 100` that lived here was DEAD (nothing read it) and
@@ -171,14 +170,6 @@ _PROMPT_PATCH_STACK: List[Tuple[Any, Any]] = []
 
 _SPINNER_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _SPINNER_ASCII = "|/\\"
-
-
-#: A percentile over fewer samples than this is not a percentile, it is a
-#: number with a percentile's NAME on it - and the rail's own gates read these
-#: fields, so the key cannot simply go away. The honest shape is a STATISTIC
-#: NAME that says which statistic it is, plus the SAMPLE COUNT, so a reader
-#: (and a load probe) can tell a p95 over 400 samples from a p95 over 3.
-PERCENTILE_MIN_SAMPLES = 20
 
 
 class _UIMetrics:
@@ -218,50 +209,6 @@ class _UIMetrics:
         upper = min(lower + 1, len(ordered) - 1)
         weight = position - lower
         return round(ordered[lower] + (ordered[upper] - ordered[lower]) * weight, 3)
-
-    @classmethod
-    def _statistic(cls, values: List[float], fraction: float) -> Dict[str, Any]:
-        """One named statistic, with the count that makes it defensible.
-
-        **A p95 over 3 samples is not a p95.** It is the largest of three
-        numbers wearing a percentile's name, and a reader who believes it is
-        a p95 will draw the wrong conclusion about the tail - which is the
-        entire reason anyone reaches for a percentile. So below
-        :data:`PERCENTILE_MIN_SAMPLES` this reports a ``max`` under
-        ``statistic: "max"``, above it a ``p95`` under ``statistic: "p95"``,
-        and ALWAYS the sample count.
-
-        The shape is additive and keeps ``value`` alongside the named key, so
-        an existing consumer reading a number still reads one; what it cannot
-        do any more is read a percentile's name off a statistic that is not
-        one.
-        """
-        count = len(values)
-        if count < PERCENTILE_MIN_SAMPLES:
-            return {
-                "statistic": "max" if values else "unavailable",
-                "value": round(max(values), 3) if values else None,
-                "samples": count,
-                "max": round(max(values), 3) if values else None,
-                "p95": None,
-                "p95_meaningful": False,
-                "reason": (
-                    ""
-                    if values
-                    else "not_measured"
-                ),
-                "p95_min_samples": PERCENTILE_MIN_SAMPLES,
-            }
-        return {
-            "statistic": f"p{int(round(fraction * 100))}",
-            "value": cls._percentile(values, fraction),
-            "samples": count,
-            "max": round(max(values), 3),
-            "p95": cls._percentile(values, fraction),
-            "p95_meaningful": True,
-            "reason": "",
-            "p95_min_samples": PERCENTILE_MIN_SAMPLES,
-        }
 
     def observe(
         self,
@@ -317,34 +264,11 @@ class _UIMetrics:
             result["python_memory_bytes"] = 0
         for name in self._NAMES:
             values = self._samples.get(name, [])
-            # `p95` is POPULATED AT EVERY SAMPLE COUNT and the honesty is
-            # ADDITIVE beside it. That is a deliberate reconciliation rather
-            # than a compromise: `evals/daily_driver.py` computes its own
-            # sample floors (`_TUI_MIN_INPUT_SAMPLES = 3`) and
-            # `tests/test_tui_contract.py` asserts
-            # `performance["input_ack"]["p95"] < 100`, so nulling the key
-            # below a floor would silently un-gate a load gate - a gate that
-            # reads as passing because it stopped measuring. What is added
-            # instead is the fact that makes it honest: WHICH statistic this
-            # is, HOW MANY samples it is over, and whether a tail claim is
-            # defensible.
             result[name] = {
                 "samples": len(values),
                 "p50": self._percentile(values, 0.5),
                 "p95": self._percentile(values, 0.95),
                 "max": round(max(values), 3) if values else None,
-                "median": self._percentile(values, 0.5),
-                # The tail statistic, NAMED. Below the floor this is a max,
-                # and a reader is told so rather than being handed a p95
-                # over three numbers.
-                "tail": self._statistic(values, 0.95),
-                "p95_meaningful": len(values) >= PERCENTILE_MIN_SAMPLES,
-                "p95_min_samples": PERCENTILE_MIN_SAMPLES,
-                "p95_reason": (
-                    ""
-                    if len(values) >= PERCENTILE_MIN_SAMPLES
-                    else ("not_measured" if not values else "too_few_samples")
-                ),
             }
         return result
 
@@ -556,13 +480,13 @@ def _neo_textual_theme(tokens: Optional[Any] = None) -> Any:
     variables.update(
         {
             "input-cursor-background": active["accent_text"],
-            "input-cursor-foreground": active["text_primary"],
+            "input-cursor-foreground": active["bg_base"],
             "input-selection-background": active["selection_bg"] + "66",
             "input-selection-foreground": active["selection_fg"],
             "screen-selection-background": active["selection_bg"] + "7F",
             "screen-selection-foreground": active["selection_fg"],
             "block-cursor-background": active["accent_text"],
-            "block-cursor-foreground": active["text_primary"],
+            "block-cursor-foreground": active["bg_base"],
             "block-cursor-blurred-background": active["accent_primary"] + "4C",
             "block-cursor-blurred-foreground": active["text_primary"],
             "border": active["accent_text"],
@@ -872,15 +796,19 @@ class _PromptScreen(ModalFrame[str]):
         width: 90%;
         max-width: 100;
         height: auto;
-        max-height: 80%;
+        max-height: 100%;
         padding: 1 2;
         background: $surface;
-        border: round $neo-accent;
+        border: round $neo-border;
     }
     #prompt-title {
         color: $neo-accent;
         text-style: bold;
         margin-bottom: 1;
+    }
+    #prompt-title.scoped-approval {
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     #prompt-body {
         height: auto;
@@ -888,7 +816,12 @@ class _PromptScreen(ModalFrame[str]):
         margin-bottom: 1;
     }
     #prompt-input {
-        border: round $neo-accent;
+        border: round $neo-border;
+        background: $neo-panel-hover;
+    }
+    #prompt-input:focus {
+        border: round $neo-focus;
+        background-tint: $neo-panel-hover 0%;
     }
     #prompt-hint {
         color: $neo-secondary; /* text-secondary (design token), not a random grey */
@@ -896,18 +829,27 @@ class _PromptScreen(ModalFrame[str]):
     }
     """
 
-    def __init__(self, question: str, body_lines: Optional[List[Text]] = None) -> None:
+    def __init__(
+        self, question: str, body_lines: Optional[List[Text]] = None, *, hint: str = ""
+    ) -> None:
         super().__init__()
         self._question = question
         self._body = body_lines or []
+        self._hint = hint
         self._dismissed = False
 
     def compose(self) -> ComposeResult:
         with Vertical(id="prompt-box"):
-            yield Static(escape(self._question), id="prompt-title")
-            yield RichLog(id="prompt-body", markup=False, wrap=False)
+            yield Static(
+                escape(self._question),
+                id="prompt-title",
+                classes="scoped-approval" if self._hint else None,
+            )
+            yield RichLog(id="prompt-body", markup=False, wrap=False, auto_scroll=False)
             yield Input(placeholder="answer", id="prompt-input")
-            yield Static("enter submit · tab focus · esc cancel", id="prompt-hint")
+            yield Static(
+                self._hint or "enter submit · tab focus · esc cancel", id="prompt-hint"
+            )
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -916,6 +858,23 @@ class _PromptScreen(ModalFrame[str]):
         for ln in self._body:
             body.write(ln)
         self.query_one("#prompt-input", Input).focus()
+
+    def _fit_modal(self, size: Any = None) -> None:
+        previous = self._fitted_to
+        super()._fit_modal(size)
+        if self._fitted_to != previous:
+            self.call_after_refresh(self._fit_prompt_body)
+
+    def _fit_prompt_body(self) -> None:
+        """Leave room for the input and key hints after their text wraps."""
+        box = self.query_one("#prompt-box", Vertical)
+        body = self.query_one("#prompt-body", RichLog)
+        hint = self.query_one("#prompt-hint", Static)
+        limit = box.styles.max_height
+        if limit is not None and box.region.height:
+            max_rows = int(limit.resolve(self.size, self.size))
+            chrome_rows = hint.region.bottom - box.region.y - body.region.height
+            body.styles.max_height = max(1, max_rows - chrome_rows - box.gutter.bottom)
 
     def _dismiss_once(self, result: Optional[str]) -> None:
         """Dismiss guarded against double-firing (an enter can deliver
@@ -954,8 +913,10 @@ class _ConfirmScreen(_PromptScreen):
         question: str,
         body_lines: Optional[List[Text]] = None,
         default: str = "y",
+        *,
+        hint: str = "",
     ) -> None:
-        super().__init__(question, body_lines)
+        super().__init__(question, body_lines, hint=hint)
         self._default = default
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
@@ -987,6 +948,11 @@ class _OnboardScreen(ModalFrame[Any]):
     credentials were saved.
     """
 
+    BINDINGS: ClassVar[list[Binding]] = [
+        Binding("alt+left", "back", "Back", show=False, priority=True)
+    ]
+    WIDTH_LIMIT = _design.LANDING_MAX_COLUMNS
+
     CSS = """
     _OnboardScreen {
         align: center middle;
@@ -995,32 +961,53 @@ class _OnboardScreen(ModalFrame[Any]):
         width: 90%;
         max-width: 100;
         height: auto;
-        max-height: 85%;
+        max-height: 95%;
         padding: 1 2;
         background: $surface;
-        border: round $neo-accent;
     }
     #onboard-title {
         color: $neo-accent;
         text-style: bold;
         margin-bottom: 1;
     }
+    #onboard-body {
+        height: auto;
+    }
+    #onboard-pick, #onboard-pick:focus {
+        height: auto;
+        max-height: 40vh;
+        border: none;
+        background: $surface;
+        text-style: none;
+    }
+    #onboard-pick > .option-list--option-highlighted {
+        color: $neo-accent;
+        background: $neo-panel-hover;
+    }
     #onboard-hint {
         color: $neo-secondary;
         margin-top: 1;
     }
     #onboard-error {
-        color: $neo-accent;
+        color: $neo-error;
         margin-top: 1;
     }
-    #onboard-input {
-        border: round $neo-accent;
+    #onboard-input, #onboard-input:focus {
+        height: 1;
+        padding: 0 1;
+        border: none;
+        background: $neo-panel-hover;
+        background-tint: $neo-panel-hover 0%;
     }
     """
 
-    def __init__(self, model_tier: str = "global") -> None:
+    def __init__(
+        self, model_tier: str = "global", *, provider_hint: str = "", model_hint: str = ""
+    ) -> None:
         super().__init__()
         self._tier = model_tier if model_tier in ("global", "project") else "global"
+        self._provider_hint = provider_hint
+        self._model_hint = model_hint
         self._step = "pick"
         self._pid = ""
         self._base: Optional[str] = None
@@ -1028,7 +1015,6 @@ class _OnboardScreen(ModalFrame[Any]):
         self._key = ""
         self._error = ""
         self._dismissed = False
-        self._testing = False
         self._render_task = None
 
     def compose(self) -> ComposeResult:
@@ -1036,7 +1022,7 @@ class _OnboardScreen(ModalFrame[Any]):
             yield Static("", id="onboard-title")
             yield Vertical(id="onboard-body")
             yield Static("", id="onboard-error")
-            yield Static("esc skip (offline mode)", id="onboard-hint")
+            yield Static("", id="onboard-hint", markup=False)
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -1052,10 +1038,20 @@ class _OnboardScreen(ModalFrame[Any]):
             pass
 
     def on_key(self, events_key: events.Key) -> None:
-        if events_key.key == "escape" and not self._testing:
+        if events_key.key == "escape":
             events_key.stop()
             events_key.prevent_default()
             self._dismiss_once(None)
+
+    async def action_back(self) -> None:
+        """Return to the previous field without clearing the model or endpoint."""
+        previous = {"base": "pick", "model": "base", "key": "model"}
+        step = previous.get(self._step)
+        if step:
+            self._step = step
+            self._error = ""
+            self._key = ""
+            await self._render_step()
 
     # -- steps ---------------------------------------------------------
 
@@ -1095,6 +1091,15 @@ class _OnboardScreen(ModalFrame[Any]):
         if title is None or body is None or err is None:
             return
         err.update(_m(f"[neo.error]{escape(self._error)}[/]") if self._error else "")
+        err.display = bool(self._error)
+        hint_node = self.query_one("#onboard-hint", Static)
+        hint_node.update({
+            "pick": "Enter choose    Esc close",
+            "base": "Enter continue    Alt+Left back    Esc close",
+            "model": "Enter continue    Alt+Left back    Esc close",
+            "key": "Enter check connection    Alt+Left back    Esc close",
+            "testing": "Esc cancel setup",
+        }[self._step])
 
         async def mount_child(child: Any) -> bool:
             for _ in range(100):
@@ -1110,16 +1115,21 @@ class _OnboardScreen(ModalFrame[Any]):
         except Exception:
             pass
         if self._step == "pick":
-            title.update(_m("[neo.accent]Configure a model (once)[/]"))
+            title.update("Choose a model provider")
             opts = OptionList(id="onboard-pick")
             for pid in _ob.PRESET_ORDER:
                 p = _ob.PRESETS[pid]
-                hint = p.get("key_hint") or "no key needed"
-                opts.add_option(Option(f"{p['label']} — {hint}", id=pid))
+                label = str(p["label"]).split(" (", 1)[0]
+                if pid == "ollama":
+                    label = "Ollama (local, no API key)"
+                elif pid == "custom":
+                    label = "Custom OpenAI-compatible endpoint"
+                opts.add_option(Option(label, id=pid))
             if not await mount_child(opts):
                 return
             try:
-                opts.highlighted = 0  # Enter works without arrow keys
+                order = _ob.PRESET_ORDER
+                opts.highlighted = order.index(self._provider_hint) if self._provider_hint in order else 0
             except Exception:
                 pass
             opts.focus()
@@ -1129,12 +1139,12 @@ class _OnboardScreen(ModalFrame[Any]):
                 if p["kind"] == "official":
                     title.update(
                         _m(
-                            "[neo.accent]base_url[/] [neo.muted](empty = litellm default)[/]"
+                            "[neo.accent]Endpoint[/] [neo.muted](blank uses the provider default)[/]"
                         )
                     )
                     pre = self._base or ""
                 else:
-                    title.update(_m("[neo.accent]base_url[/] [neo.muted](editable)[/]"))
+                    title.update("Endpoint URL")
                     pre = (
                         self._base
                         if self._base is not None
@@ -1145,30 +1155,32 @@ class _OnboardScreen(ModalFrame[Any]):
                 sugg = list(p.get("models") or [])
                 title.update(
                     _m(
-                        "[neo.accent]model[/]"
+                        "[neo.accent]Model ID[/]"
                         + (
-                            f" [neo.muted](suggestions: {escape(', '.join(sugg))})[/]"
+                            f" [neo.muted](suggested: {escape(', '.join(sugg))})[/]"
                             if sugg
-                            else " [neo.muted](free text)[/]"
+                            else ""
                         )
                     )
                 )
                 inp = Input(
-                    value=self._model or (sugg[0] if sugg else ""), id="onboard-input"
+                    value=self._model or (sugg[0] if sugg else ""),
+                    placeholder="Model ID from your provider",
+                    id="onboard-input",
                 )
             else:
-                hint = p.get("key_hint") or "api_key"
+                hint = "leave blank for a local endpoint" if _ob._is_local_base(self._base) else "paste the API key from your provider"
                 title.update(
-                    _m(f"[neo.accent]api_key[/] [neo.muted]({escape(hint)})[/]")
+                    _m(f"[neo.accent]API key[/] [neo.muted]({escape(hint)})[/]")
                 )
                 inp = Input(value="", password=True, id="onboard-input")
             if not await mount_child(inp):
                 return
             inp.focus()
         elif self._step == "testing":
-            title.update(_m("[neo.accent]Testing the endpoint...[/]"))
+            title.update("Checking the connection")
             if not await mount_child(
-                Static("one tiny live call; nothing is saved until it passes")
+                Static("Neo saves these settings when the check passes.")
             ):
                 return
 
@@ -1186,7 +1198,7 @@ class _OnboardScreen(ModalFrame[Any]):
         self._pid = pid
         p = _ob.PRESETS[pid]
         self._base = None if p["kind"] == "official" else str(p.get("base_url") or "")
-        self._model = ""
+        self._model = self._model_hint if pid == self._provider_hint else ""
         self._key = ""
         self._error = ""
         self._step = "base"
@@ -1199,16 +1211,28 @@ class _OnboardScreen(ModalFrame[Any]):
         from cli import onboard as _ob
 
         val = event.value.strip()
-        if val.startswith("/"):
+        if self._step != "key" and val.startswith("/"):
             self._dismiss_once(val)
             return
         if self._step == "base":
+            from urllib.parse import urlsplit
+
             p = self._preset()
+            if val:
+                try:
+                    endpoint = urlsplit(val)
+                    valid = endpoint.scheme in ("http", "https") and bool(endpoint.hostname)
+                except ValueError:
+                    valid = False
+                if not valid:
+                    self._error = "Enter an endpoint URL beginning with https:// or http://."
+                    await self._render_step()
+                    return
             if p["kind"] == "official":
                 self._base = val or None
             else:
                 if self._pid == "custom" and not val:
-                    self._error = "Custom needs a base_url."
+                    self._error = "Enter the endpoint URL from your provider."
                     await self._render_step()
                     return
                 self._base = val or None
@@ -1225,17 +1249,16 @@ class _OnboardScreen(ModalFrame[Any]):
             self._step = "key"
             await self._render_step()
         else:
-            p = self._preset()
-            no_key_ok = bool(p.get("no_key")) or _ob._is_local_base(self._base)
-            if not val and not no_key_ok:
-                self._error = "api_key is required for this endpoint."
+            if not val and not _ob._is_local_base(self._base):
+                self._error = "This endpoint needs an API key."
                 await self._render_step()
                 return
             self._key = val
             self._error = ""
             self._step = "testing"
             await self._render_step()
-            self._run_test()
+            if not self._dismissed:
+                self._run_test()
 
     def _run_test(self) -> None:
         """One tiny live litellm call off the UI thread (a blocking
@@ -1245,7 +1268,6 @@ class _OnboardScreen(ModalFrame[Any]):
 
         from cli import onboard as _ob
 
-        self._testing = True
         provider = str(self._preset().get("provider") or "openai")
         model, key, base = self._model, self._key, self._base
 
@@ -1279,7 +1301,8 @@ class _OnboardScreen(ModalFrame[Any]):
     def _on_test_done(self, ok: bool, err: str) -> None:
         """Test verdict back on the UI thread: save (dismiss True) or
         show the error and return to the key step (nothing saved)."""
-        self._testing = False
+        if self._dismissed:
+            return
         if ok:
             from cli import onboard as _ob
 
@@ -1292,14 +1315,24 @@ class _OnboardScreen(ModalFrame[Any]):
                     self._tier,
                 )
             except (ValueError, OSError) as exc:
-                self._error = f"Could not save settings: {exc}"
+                self._error = f"Could not save settings ({type(exc).__name__}). Check that settings are writable."
                 self._step = "key"
                 self._schedule_render()
                 return
             self._dismiss_once(True)
             return
-        self._error = f"Test failed: {err} — fix the key and press enter."
-        self._step = "key"
+        from cli.auth import classify_failure
+
+        failure = classify_failure(err, self._pid, timeout_s=60)
+        self._error = (
+            failure.sentence
+            if failure.kind not in {"unknown", "cancelled"}
+            else "Connection check failed. Try again, or go back to check the model and endpoint."
+        )
+        if failure.kind == "model_not_found":
+            self._error = "That model is unavailable at this endpoint. Enter a model ID from your provider."
+        self._key = ""
+        self._step = "model" if failure.kind == "model_not_found" else "key"
         self._schedule_render()
 
 
@@ -1432,8 +1465,8 @@ class _RunState:
                     "run_start",
                     "task_start",
                     "project_start",
-                ) and data.get("mode"):
-                    reported_mode = str(data.get("mode") or "")
+                ):
+                    reported_mode = _rv.reported_run_mode(data)
                     self.mode = {
                         "agent": "agent_task",
                         "agent_task": "agent_task",
@@ -1450,9 +1483,14 @@ class _RunState:
                         "research": "research",
                         "connector": "connector",
                         "build": "build",
+                        "ask": "ask",
+                        "explore": "explore",
+                        "review": "review",
+                        "debug": "debug",
+                        "project": "build",
                     }.get(reported_mode, self.mode)
-                elif kind == "project_start":
-                    self.mode = "build"
+                    if kind == "project_start":
+                        self.mode = "build"
                 if kind == "run_started":
                     kind = "task_start"
                 elif kind == "run_finished":
@@ -1600,15 +1638,9 @@ class _RunState:
         if self.thinking:
             frames = "" if reduced_motion else ui.thinking_frames()
             spinner = frames[frame % len(frames)] if frame >= 0 and frames else ""
-            joke = (
-                ""
-                if reduced_motion
-                else (ui.joke_at(frame // 36) if frame >= 0 else ui.JOKES[0])
-            )
         else:
             frames = _spinner_frames(reduced_motion)
             spinner = frames[frame % len(frames)] if frame >= 0 and frames else ""
-            joke = ""
         phase = self.phase
         if self.cancel_requested:
             phase = "cancel requested"
@@ -1642,12 +1674,16 @@ class _RunState:
             and not self.cancel_requested
         ):
             phase = typed.label()
+            if typed.detail and typed.detail in self.phase:
+                phase = f"{typed.phase.value} · {self.phase}"
+                if typed.slow:
+                    phase += " · still working"
             if self.phase and self.phase not in phase:
                 phase = f"{phase} · {self.phase}"
         action = ""
         if self.mode not in ("fix",) and not self.todo.steps:
             action = self.projection.current_action or ""
-            if action and action != phase:
+            if action and action not in phase:
                 phase = f"{phase} · {action}"
         return LoadingState(
             task_id=self.task_id,
@@ -1658,7 +1694,6 @@ class _RunState:
             elapsed_s=elapsed,
             thinking=self.thinking,
             spinner=spinner,
-            joke=joke,
         ).render()
 
 
@@ -1808,23 +1843,9 @@ def _todo_marks() -> Dict[str, tuple]:
 # failed to parse is the very defect this exists to remove.
 # ---------------------------------------------------------------------------
 
-#: Projection rows whose fact the rail states in its OWN block, PLUS the
-#: rows the RUN LINE states and the rail therefore must not repeat.
-#:
-#: `action` was added this round. `cli/runview.status_lines` publishes
-#: `action <current_action>` (and a `tool` row beside it), and the run line
-#: publishes the same words - so a reader saw `action reviewing model
-#: response` on the rail and the same line on the run line, one screen apart.
-#: Measured on the live rail at 120x40 in agent_task mode: the fact was
-#: present in BOTH, i.e. STILL OPEN after the `time`/`cost` removal.
-#:
-#: It is dropped by LABEL through the same declared-vocabulary mechanism the
-#: other rows use, and the same rule applies: a row whose label cannot be read
-#: is KEPT, because a filter that silently drops a fact it failed to parse is
-#: the defect this mechanism exists to remove. The run line is the load-bearing
-#: live surface and it keeps the copy.
+#: Projection rows whose fact the rail states in its OWN block.
 _RAIL_ROW_LABELS_OWNED_ELSEWHERE = frozenset(
-    {"elapsed", "usage", "checkpoints", "diagnostics", "action"}
+    {"elapsed", "usage", "checkpoints", "diagnostics"}
 )
 
 
@@ -1859,110 +1880,22 @@ def _drop_rail_duplicate_rows(lines: List[str]) -> List[str]:
     ]
 
 
-def _approval_statusline_text(state: Any) -> str:
-    """Return the permission mode row for the statusline, e.g. ``[ASK] (/approval)``.
-
-    Module level rather than a method so both shells can read one
-    implementation, and TOTAL: a session whose mode cannot be resolved renders
-    ``[?] (/approval)`` rather than nothing, because an unreadable permission
-    state must never be indistinguishable from an absent one -- a statusline
-    that simply omits the mode is read as "the mode is fine".
-
-    The marker is ASCII by construction (``cli.approval_modes.MODE_MARKERS``),
-    so it renders on a ``cp1252`` console with no glyph probe. A permission
-    marker that needs an encoding fallback is a permission marker somebody
-    cannot read.
-    """
-    try:
-        from cli import approval_modes as _am
-
-        declared = str((state or {}).get("approval_mode") or "").strip()
-        mode = (
-            _am.normalize_mode(declared)
-            if declared
-            else _am.resolve_mode((state or {}).get("config"))[0]
-        )
-        return f"{_am.mode_marker(mode)} (/approval)"
-    except Exception:
-        return "[?] (/approval)"
-
-
-def _approval_mode_is_deviation(state: Any) -> bool:
-    """Whether the session's approval mode differs from the asking default.
-
-    The one question the statusline row is asking, kept separate from the
-    renderer so the "is this worth a row" decision is a NAME rather than a
-    string comparison buried in a statusline builder. An unresolvable mode
-    answers ``True``: an unknown permission state is a deviation worth a row.
-    """
-    try:
-        from cli import approval_modes as _am
-
-        declared = str((state or {}).get("approval_mode") or "").strip()
-        mode = (
-            _am.normalize_mode(declared)
-            if declared
-            else _am.resolve_mode((state or {}).get("config"))[0]
-        )
-        return _am.normalize_mode(mode) != _am.MODE_DEFAULT
-    except Exception:
-        return True
-
-
-def _commands_outcome_for_gate(decision: Any) -> str:
-    """Map a ``review.log`` decision word onto the permission vocabulary.
-
-    A thin delegation to ``cli.permission_ui.outcome_for_gate_decision``, and it
-    is a function rather than an inline expression because the TUI and the REPL
-    both need it and the gate's five words and the permission vocabulary's
-    seven are different questions. Two inline mappings is how ``Ctrl+C`` became
-    ``error``/1 in one shell and ``cancelled``/130 in the other.
-    """
-    from cli import permission_ui as _pui
-
-    return _pui.outcome_for_gate_decision(decision)
-
-
-def view_summary_for(request: Any) -> str:
-    """Return the one-line effect summary for a raw request mapping.
-
-    A total reader, because the settled-gate branch runs BEFORE
-    ``approval_request_view`` is built: a gate somebody else already decided has
-    to be reported, and building the view there would be a second code path for
-    the same sentence. Falls back to naming the request id rather than
-    rendering nothing.
-    """
-    if isinstance(request, dict):
-        parts = []
-        if request.get("command"):
-            parts.append(str(request.get("command")))
-        if request.get("server"):
-            parts.append(f"MCP server: {request.get('server')}")
-        if request.get("side_effect"):
-            parts.append(str(request.get("side_effect")))
-        if parts:
-            return " · ".join(parts)
-        return str(request.get("request_id") or "the pending approval")
-    return str(request or "the pending approval")
-
-
 class NeoApp(App):
     """The persistent neo session shell (full-screen textual app)."""
 
     TITLE = "neo"
-    SUB_TITLE = "the AI harness that fixes bugs"
+    SUB_TITLE = "Coding agent"
 
     CSS = f"""{_CSS_THEME_PREFIX}
     Screen {{
         layout: vertical;
         background: $neo-background;
     }}
-    /* Header: the compact header (version/model/repo/status) — the
-       splash-vs-header design; the wordmark splash renders inside the
-       transcript on first launch instead of stealing the layout. */
+    /* Keep the repository, model and current status on one line. */
     #neo-header {{
         height: 1;
         padding: 0 1;
+        background: $neo-background;
     }}
     #neo-brand {{
         width: 1fr;
@@ -1999,6 +1932,7 @@ class NeoApp(App):
         color: $neo-accent;
         margin-left: 1;
         content-align: right middle;
+        background: $neo-background;
     }}
     /* Middle: transcript (1fr) + the live sidebar (todo + status
        panel). The sidebar fills the previously-empty right rail with
@@ -2010,15 +1944,50 @@ class NeoApp(App):
         width: 1fr;
         min-width: 0;
         padding: 0 1;
-        border-top: solid $neo-border;
+        background: $neo-background;
         scrollbar-size: 1 1;
+        scrollbar-background: $neo-background;
+    }}
+    #neo-welcome, #neo-landing-space {{
+        display: none;
+    }}
+    #neo-dock {{
+        width: 100%;
+        height: auto;
+        align: center top;
+    }}
+    .neo-landing #neo-welcome {{
+        display: block;
+        width: 100%;
+        max-width: {_design.LANDING_MAX_COLUMNS};
+        height: auto;
+        padding: 1 2;
+        background: $neo-panel;
+        border-left: thick $neo-highlight;
+        margin-bottom: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }}
+    .neo-landing #neo-header {{
+        visibility: hidden;
+    }}
+    .neo-landing #neo-landing-space {{
+        display: block;
+        height: 1fr;
+    }}
+    .neo-landing.neo-short #neo-welcome {{
+        max-height: 2;
+        padding: 0 2;
+        margin-bottom: 0;
+    }}
+    .neo-landing #neo-inputwrap, .neo-landing #neo-hints {{
+        max-width: {_design.LANDING_MAX_COLUMNS};
     }}
     #neo-side {{
         width: 0;
         min-width: 0;
         padding: 0 1;
         background: $neo-panel;
-        border-right: solid $neo-border;
         display: none;
     }}
     #neo-side-header {{
@@ -2044,12 +2013,12 @@ class NeoApp(App):
         width: 0;
         min-width: 0;
         padding: 0 1;
-        background: $neo-panel;
-        border-left: solid $neo-border;
+        background: $neo-background;
         display: none;
     }}
     #neo-context-header {{
         color: $neo-accent;
+        background: $neo-panel;
         text-style: bold;
         margin-bottom: 1;
     }}
@@ -2078,15 +2047,14 @@ class NeoApp(App):
     #neo-context-legend {{
         margin-bottom: 0;
     }}
-    /* Run-line: the ONLY live widget during a run — updated in place.
-       Sits on a raised panel surface with a left activity edge in the
-       logo's crimson (active = accent, per the design system). */
+    /* Live activity shares the composer's left inset. */
     #neo-runline {{
         height: 1;
-        padding: 0 1;
-        background: $neo-panel;
-        border-left: outer $neo-accent;
+        padding: 0 2;
+        background: $neo-background;
         display: none;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }}
     /* Stream paint (R2-17): the bounded live-text peephole, directly
        under the one-line run line. A SEPARATE widget on purpose — the
@@ -2102,24 +2070,33 @@ class NeoApp(App):
         display: none;
         overflow: hidden;
     }}
-    /* Input box pinned directly under the transcript (spacing
-       tightened: the transcript's own border is the only divider —
-       no empty band between the two). */
+    /* Give the prompt its own surface in both the workspace and the transcript. */
     #neo-inputwrap {{
         height: 3;
-        padding: 0 1;
-    }}
-    #neo-input {{
-        border: round $neo-border;
+        width: 100%;
+        padding: 0 2;
+        align: left middle;
         background: $neo-panel;
     }}
-    #neo-input:focus {{
-        border: round $neo-accent;
-        /* textual's Input:focus default is `background-tint: $foreground
-           5%` — a non-token lighter blend (probe-verified).
-           Focus is an INTERACTIVE state, so it uses the token for
-           elevated/interactive surfaces: bg-panel-hover, exactly. */
+    #neo-prompt-mark {{
+        width: 2;
+        height: 1;
+        color: $neo-accent;
+        text-style: bold;
+    }}
+    #neo-input {{
+        width: 1fr;
+        height: 1;
+        padding: 0;
+        border: none;
+        background: $neo-panel;
+    }}
+    #neo-inputwrap:focus-within,
+    #neo-inputwrap:focus-within #neo-input {{
         background: $neo-panel-hover;
+    }}
+    #neo-input:focus {{
+        border: none;
         background-tint: $neo-panel-hover 0%;
     }}
     /* Focus-visible, for every focusable surface including the
@@ -2155,17 +2132,18 @@ class NeoApp(App):
         height: 1;
         padding: 0 1;
         color: $neo-text;
-        background: $neo-panel;
-        border-left: outer $neo-focus;
+        background: $neo-background;
+        border-left: outer $neo-border;
         display: none;
         overflow: hidden;
         text-overflow: ellipsis;
     }}
-    /* Hint bar: keyboard shortcuts, OpenCode-style. */
+    /* Keep the active keyboard shortcuts close to the composer. */
     #neo-hints {{
+        width: 100%;
         height: 1;
-        padding: 0 1;
-        background: $neo-panel;
+        padding: 0 2;
+        background: $neo-background;
         color: $neo-secondary;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -2201,13 +2179,6 @@ class NeoApp(App):
     #neo-sidebar-startup {{
         height: auto;
         margin-bottom: 1;
-        text-wrap: nowrap;
-        text-overflow: ellipsis;
-    }}
-    #neo-sidebar-footer {{
-        height: auto;
-        margin-bottom: 0;
-        color: $neo-secondary;
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }}
@@ -2297,6 +2268,7 @@ class NeoApp(App):
             file_config if isinstance(file_config, dict) else None
         )
         self.file_config: Dict[str, Any] = dict(file_config or {})
+        self._provider_model: Optional[str] = None
         self._tokens_before = ui.active_tokens()
         self._tokens = resolve_theme(
             name=theme or self.file_config.get("theme"),
@@ -2353,14 +2325,9 @@ class NeoApp(App):
         self._pending_run_text: Optional[str] = None
         self._diff_generation = 0
         self._last_resize_state: Optional[Dict[str, Any]] = None
-        # First-run onboarding: run_tui passes True only on a real TTY;
-        # on_mount then offers the modal wizard when no usable model is
-        # set. An explicit flag (not an isatty probe at mount — textual
-        # swaps sys.stdout under Pilot, so a mount-time probe fires in
-        # headless test drives) keeps direct NeoApp(...) construction
-        # modal-free.
+        # Native sessions offer recovery for unreadable conversations.
+        # Provider setup is opened from /login after the workspace mounts.
         self._onboard_prompt = bool(onboard_prompt)
-        self._onboard_push_started = False
         # A corrupt conversation found at startup, offered for quarantine
         # once the first refresh lands (never auto-recovered).
         self._corrupt_session_id: Optional[str] = None
@@ -2386,7 +2353,6 @@ class NeoApp(App):
         self._run_stop: Optional[threading.Event] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._worker_ident: Optional[int] = None
-        self._exit_code: int = 0
         self._shutting_down = False
         self._spinner_frame = 0
         self._cap = _CapturedConsole()
@@ -2404,7 +2370,6 @@ class NeoApp(App):
         # and speaks JSON-RPC. That is worker-thread work: inline it blocks
         # the one interaction the prompt gates at 250 ms.
         self._diagnostics_thread: Optional[threading.Thread] = None
-        self._memory_thread: Optional[threading.Thread] = None
         # -- layout authority (cli/design.py) -----------------------------
         # The sidebar MODE, the collapsed sections, and the density are
         # persisted user layout preferences, not run configuration: a value
@@ -2566,9 +2531,8 @@ class NeoApp(App):
 
         A `warn` mode is honoured: the conflict is rendered and the app
         continues, because an operator who set it has decided their two
-        sessions will not collide. A refusal is NOT a crash - it is a
-        screen and an exit code, because a stack trace is not an answer a
-        person can act on.
+        sessions will not collide. A refusal names the other instance after
+        returning to the terminal.
         """
         try:
             from cli import session as _session
@@ -2616,10 +2580,6 @@ class NeoApp(App):
         except Exception:
             self._instance_lease = None
             return
-        for line in list(report.get("lines") or [])[:1]:
-            if str(report.get("enforced")):
-                self._transcript_ui(f"[neo.muted]{escape(str(line))}[/]")
-
     def _release_instance_guard(self) -> None:
         """Release the lease. Safe to call twice, and never raises."""
         lease, self._instance_lease = self._instance_lease, None
@@ -2631,21 +2591,14 @@ class NeoApp(App):
             pass
 
     def _render_refusal(self) -> None:
-        """Refuse to mount, with an answer the reader can act on."""
+        """Print the repository conflict after Textual restores the terminal."""
+        from cli.exit_codes import EXIT_CODES
+
         exc = self._instance_refusal
-        lines = list(exc.lines()) if exc is not None else ["this repository is busy"]
-        for line in lines:
-            self._transcript_ui(f"[neo.error]{escape(str(line))}[/]")
-        self._transcript_ui(
-            "[neo.muted]two agents on one worktree overwrite each other. "
-            'Close the other session, or set `session_instance_guard = "warn"` '
-            "if you are certain they will not collide.[/]"
-        )
-        try:
-            self.push_screen(_RefusalScreen(lines))
-        except Exception:
-            pass
-        self.exit(return_code=3)
+        lines = exc.lines() if exc is not None else ["This repository is busy."]
+        message = Text("\n").join(Text(ui.sanitize_text(line)) for line in lines)
+        message.append("\nClose the other Neo session and try again.")
+        self.exit(return_code=EXIT_CODES["environment_error"], message=message)
 
     #: THE QUEUE, MOUNTED. A write-through VIEW, never a second store: the
     #: authority is ``self._command_queue`` and every mutation on this
@@ -2702,28 +2655,7 @@ class NeoApp(App):
             return None
 
     def _effective_sidebar_mode(self) -> str:
-        """The sidebar mode this shell is actually in, and why.
-
-        An EXPLICIT toggle choice wins outright, in the toggle module's own
-        vocabulary. "Explicit" means the registry reports a SOURCE other
-        than its own default — a value the user saved, not the value the
-        registry ships with. The UNSET case falls back to
-        `design.DEFAULT_SIDEBAR_MODE`, and that constant documents the
-        reason and names the test that pins it.
-
-        Reading the registry default as if the user had chosen it is the
-        exact defect this split exists to avoid: a mode the user never
-        picked must not quietly take a region away.
-
-        The vocabulary note this docstring used to carry - "the toggle
-        module speaks `auto`/`shown`/`hidden`, the layout speaks `auto`/
-        `show`/`hide`, and the translation is asserted in both directions" -
-        is GONE, because `cli.toggles.TRISTATE_VALUES` and
-        `design.SIDEBAR_MODES` are now the same three words. Two
-        vocabularies for one control was the structural half of the toggle
-        stall; there is one now, and `shown`/`hidden` survive only as
-        accepted-and-normalised input spellings.
-        """
+        """Use the toggle choice when set, falling back to saved UI preferences."""
         value = None
         try:
             source = str(self._toggles.source(self._SIDEBAR_TOGGLE) or "default")
@@ -2814,13 +2746,17 @@ class NeoApp(App):
         # `display: none` whenever it has nothing TRUE to say, which is the
         # whole point — a `0 queued` is a claim, and there is nothing queued.
         yield Static("", id="neo-statusline")
-        with Vertical(id="neo-inputwrap"):
-            yield _MeasuredInput(
-                placeholder=_commands.argument_hint(""),
-                id="neo-input",
-                metrics=self.ui_metrics,
-            )
-        yield ShellFooter("", id="neo-hints")
+        with Vertical(id="neo-dock"):
+            yield Static("", id="neo-welcome", markup=False)
+            with Horizontal(id="neo-inputwrap"):
+                yield Static(ui.GLYPHS["prompt"], id="neo-prompt-mark", markup=False)
+                yield _MeasuredInput(
+                    placeholder=_commands.argument_hint(""),
+                    id="neo-input",
+                    metrics=self.ui_metrics,
+                )
+            yield ShellFooter("", id="neo-hints")
+        yield Static("", id="neo-landing-space")
 
     def on_mount(self) -> None:
         ui.set_active_tokens(self._tokens)
@@ -2830,6 +2766,7 @@ class NeoApp(App):
         except Exception:
             pass
         self._apply_responsive_layout(self.size.width or 80, self.size.height or 24)
+        self._refresh_provider_model()
         self._render_header()
         self._set_hints()
         # Warm the palette's repo-file cache while the shell is idle so the
@@ -2844,18 +2781,13 @@ class NeoApp(App):
             return
         first_launch = _iv._is_first_launch(self.log_root)
         self._print_splash(first_launch=first_launch)
-        if first_launch and self._first_run_note:
-            self.transcript(self._first_run_note)
-        # Persistent conversation + memory-first: load (or create) the
-        # session state file, then surface repo-scoped decisions +
-        # structural index state automatically (best-effort muted lines;
-        # a prior compacted summary is shown, not hidden).
+        if not first_launch and self._first_run_note:
+            self._transcript_ui(self._first_run_note)
+            self._first_run_note = None
+        # Restore the conversation. Detailed context is available via /context.
         try:
             from cli.session import (
                 load_latest_session as _load_conversation,
-            )
-            from cli.session import (
-                session_memory_brief as _memory_brief,
             )
             from cli.session import (
                 startup_recovery_candidate as _recovery_candidate,
@@ -2885,53 +2817,6 @@ class NeoApp(App):
                     self.call_after_refresh(self._prompt_startup_recovery)
             self.conversation = _load_conversation(self.log_root, self.repo)
             self.state["conversation"] = self.conversation
-            if first_launch and self._onboard_prompt:
-
-                def load_memory() -> None:
-                    try:
-                        mem_lines = _memory_brief(self.repo, self.log_root)
-                        if mem_lines:
-                            self._safe_call(
-                                self.transcript,
-                                f"[neo.muted]context[/] [{ui.TEXT_PRIMARY}]"
-                                f"{escape(str(mem_lines[0])[:180])}[/]",
-                            )
-                    except Exception:
-                        pass
-
-                self._memory_thread = threading.Thread(
-                    target=load_memory,
-                    name="neo-memory-receipt",
-                    daemon=True,
-                )
-                self._memory_thread.start()
-            _summary = str((self.conversation or {}).get("summary") or "").strip()
-            if first_launch and _summary:
-                self.transcript(
-                    f"[neo.muted]session context: {escape(_summary[:200])}[/]"
-                )
-            try:
-                from cli.session import (
-                    build_session_context,
-                    format_session_context_status,
-                )
-
-                _context_status = format_session_context_status(
-                    build_session_context(
-                        self.conversation,
-                        repo=self.repo,
-                        task={"issue_text": "session context"},
-                        token_budget=int(
-                            self.file_config.get("session_context_tokens", 12000)
-                        ),
-                    )
-                )
-                if first_launch and _context_status:
-                    self.transcript(
-                        f"[neo.muted]context: {escape(str(_context_status)[:220])}[/]"
-                    )
-            except Exception:
-                pass
         except Exception:
             self.conversation = None
         self.query_one("#neo-input", Input).focus()
@@ -2942,27 +2827,7 @@ class NeoApp(App):
         _iv._ON_TASK_START = self._hook_task_start
         _iv._CANCEL_RUN = self._hook_cancel
         _iv._PROMPT_BODY = self._hook_prompt_body
-        # First-run onboarding: no usable model/auth anywhere in the
-        # chain -> the modal wizard, ONCE at session start (skippable
-        # via Esc, NEO_NO_ONBOARD=1). Only when run_tui opted in (real
-        # TTY) — direct construction (tests, embeds) stays modal-free.
-        try:
-            if self._onboard_prompt and not self._onboard_push_started:
-                from cli import onboard as _ob
-
-                if _ob.needs_onboarding():
-                    self._onboard_push_started = True
-                    self.push_screen(_OnboardScreen(), self._onboard_done)
-        except Exception:
-            pass
-        # R2-17 (item 5): the first-run orientation. The splash is the
-        # brand; this is the ORIENTATION — what to type, what the product
-        # promises about verification, and where the evidence lands.
-        # Three beats, because a first-run screen that is itself a wall
-        # fails exactly the way the old `/help` did.
-        if first_launch:
-            self._print_first_run()
-        else:
+        if not first_launch:
             # R2-17 (item 3): the resume briefing. One honest screen on
             # start — what happened, what it cost, what is UNVERIFIED, and
             # what happens next — re-derived from the previous run's own
@@ -2970,20 +2835,6 @@ class NeoApp(App):
             # nothing to brief and a briefing of zeros would be a
             # fabricated status.
             self._print_resume_briefing()
-
-    def _print_first_run(self) -> None:
-        """Render the first-run orientation into the transcript. Never raises."""
-        try:
-            for line in _iv.render_first_run(
-                self.repo,
-                self.log_root,
-                model=ui.strip_ansi(
-                    _iv._session_model_label(self.state, self.file_config)
-                ),
-            ):
-                self._transcript_ui(line)
-        except Exception:
-            pass
 
     def _print_resume_briefing(self) -> None:
         """Render the resume briefing into the transcript. Never raises."""
@@ -3058,17 +2909,31 @@ class NeoApp(App):
                 return
             if saved:
                 _iv._reload_file_config(self.state, self.file_config, start=self.repo)
+                self._refresh_provider_model()
                 self._render_header()
-                self.transcript(
-                    "[neo.ok]model configured[/] [neo.muted](`neo login` to change)[/]"
-                )
+                if self._needs_provider():
+                    self.transcript("[neo.warn]Connection checked and saved. Effective settings still need a model and credentials. Run /model and /doctor.[/]")
+                elif self.screen_stack[0].has_class("neo-landing"):
+                    self._render_welcome()
+                    composer = self.query_one("#neo-input", Input)
+                    composer.placeholder = self._composer_placeholder(composer.value)
+                    composer.focus()
+                else:
+                    self.transcript("[neo.ok]Model connected.[/] [neo.muted]Ask about this repository or describe a change.[/]")
+            elif self.screen_stack[0].has_class("neo-landing"):
+                self.query_one("#neo-input", Input).focus()
+            elif self._provider_model:
+                self.transcript("[neo.muted]Setup closed. Your current model is ready.[/]")
             else:
                 self.transcript(
                     "[neo.muted]no model configured (offline mode) — "
                     "`neo login` any time[/]"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            self.transcript(
+                f"[neo.warn]Could not refresh the workspace after setup ({type(exc).__name__}). "
+                "Run /model to check the effective settings.[/]"
+            )
 
     def _on_prompt_body(self, prompt: str, body_lines: List[str]) -> None:
         """The _PROMPT_BODY hook: remember the context lines the backend
@@ -3112,7 +2977,6 @@ class NeoApp(App):
         if self._connector_cancel is not None:
             self._connector_cancel.set()
         self._context_thread = None
-        self._memory_thread = None
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._interrupt_worker()
         if ui.active_tokens() == self._tokens:
@@ -3129,7 +2993,7 @@ class NeoApp(App):
         welded into one run-on token. The fit is therefore resolved once,
         here, from the word that is actually about to be published.
         """
-        model = ui.strip_ansi(_iv._session_model_label(self.state, self.file_config))
+        model = self._provider_model or "not configured"
         status = ui.strip_ansi(status_text or self._status or _STATUS_IDLE)
         header = HeaderModel(
             version=self.version,
@@ -3156,7 +3020,7 @@ class NeoApp(App):
             if "wait" in text.lower() or "approval" in text.lower()
             else "neo.ok"
             if text.lower() in ("success", "completed")
-            else "neo.running"
+            else "neo.glow"
             if text.lower() == "running"
             else "neo.muted"
         )
@@ -3185,7 +3049,9 @@ class NeoApp(App):
     #      color, no markup — so the same string is correct on a
     #      truecolor TTY, under `NO_COLOR`, and under `TERM=dumb`.
 
-    def _announce(self, key: Any, text: Any, *, transcript: bool = False) -> str:
+    def _announce(
+        self, key: Any, text: Any, *, transcript: bool = False, visible: bool = True
+    ) -> str:
         """Publish one state change and return the sentence, or "".
 
         `key` is the transition identity (the phase string, the approval
@@ -3194,6 +3060,9 @@ class NeoApp(App):
         screen reader read it: new terminal output, not an in-place
         repaint. Only transitions the user must not miss use it, or the
         transcript becomes a second status bar.
+
+        Routine phases use the run line on screen and keep the plain
+        announcement available to probes.
         """
         sentence = self._announcements.offer(key, text)
         if not sentence:
@@ -3201,7 +3070,7 @@ class NeoApp(App):
         try:
             widget = self.query_one("#neo-announce", Static)
             widget.update(Text(sentence, style=ui.TEXT_PRIMARY))
-            widget.styles.display = "block"
+            widget.styles.display = "block" if visible else "none"
         except Exception:
             pass
         if transcript:
@@ -3254,8 +3123,10 @@ class NeoApp(App):
             return
         try:
             if text is None:
-                active = self._run is not None or bool(
-                    self._worker_thread is not None and self._worker_thread.is_alive()
+                active = (
+                    self._run is not None
+                    or self._pending_run_text is not None
+                    or self._status in {_STATUS_RUNNING, _STATUS_WAITING}
                 )
                 footer.set_context(
                     self._layout,
@@ -3285,6 +3156,11 @@ class NeoApp(App):
         )
         self._layout = layout
         self._narrow_layout = not layout.plan_rail_visible
+        self.screen_stack[0].set_class(
+            layout.height < _design.LANDING_MIN_HEIGHT, "neo-short"
+        )
+        if self.screen_stack[0].has_class("neo-landing"):
+            self._render_welcome()
         gap = _design.rail_block_gap(self._density)
         try:
             side = self.query_one("#neo-side", PlanRail)
@@ -3341,9 +3217,10 @@ class NeoApp(App):
         except Exception:
             pass
         try:
-            self.query_one(
-                "#neo-inputwrap", Vertical
-            ).styles.height = layout.composer_height
+            wrapper = self.query_one("#neo-inputwrap", Horizontal)
+            wrapper.styles.height = layout.composer_height
+            composer = self.query_one("#neo-input", Input)
+            composer.placeholder = self._composer_placeholder(composer.value)
         except Exception:
             pass
         self._render_statusline()
@@ -3530,7 +3407,8 @@ class NeoApp(App):
                 )
             phase = str(getattr(run, "phase", "") or "working")
             return self._announce(
-                ("phase", phase), _a11y.announce_phase(phase, events=run.events)
+                ("phase", phase), _a11y.announce_phase(phase, events=run.events),
+                visible=False,
             )
         except Exception:
             return ""
@@ -3612,10 +3490,7 @@ class NeoApp(App):
                 return
             self._apply_responsive_layout(self._layout.width, self._layout.height)
             side.styles.display = "block" if self._layout.plan_rail_visible else "none"
-            heading = _m(
-                f"[neo.accent]PLAN[/] [neo.muted]{ui.DOT}[/] "
-                f"[{ui.TEXT_PRIMARY}]{escape(run.task_id)}[/]"
-            )
+            heading = _m("[neo.accent]Plan[/]")
             todo_lines: List[str] = []
             if run.todo.steps:
                 done, total = run.todo.progress()
@@ -3656,72 +3531,34 @@ class NeoApp(App):
                 todo_lines = _drop_rail_duplicate_rows(todo_lines)
             snapshot = run.projection.snapshot()
             checkpoints = list(snapshot.get("checkpoints") or [])
-            # A `checkpoints 0` heading is a bare 0 meaning "none", and this
-            # repo's core rule is that `0` must never mean "we do not know" -
-            # a reader cannot tell those two apart, and a rail that renders a
-            # zero for a run with no checkpoints spends a row and a margin on
-            # the fact that nothing happened. `cli.tui_components`' anti-clutter
-            # rule was always supposed to drop this block (its own docstring
-            # says "a run with no checkpoints has a `checkpoints 0` heading and
-            # ZERO entries, so the rule drops the block entirely"), and the
-            # `entry_counts` mapping is what makes it able to: measured before
-            # this, the rail rendered `checkpoints 0` for a run with none.
-            #
-            # So the heading is emitted only when there ARE checkpoints, and
-            # `entry_counts` is withheld for the empty case rather than
-            # reporting zero entries for a block that is not there.
-            checkpoint_lines: List[str] = []
-            if checkpoints:
+            checkpoint_lines = [
+                f"[{ui.TEXT_SECONDARY}]checkpoints[/] "
+                f"[{ui.TEXT_PRIMARY}]{len(checkpoints)}[/]"
+            ]
+            for checkpoint in checkpoints[:3]:
+                sequence = checkpoint.get("last_event_sequence", "?")
+                token = str(checkpoint.get("resume_token") or "available")
                 checkpoint_lines.append(
-                    f"[{ui.TEXT_SECONDARY}]checkpoints[/] "
-                    f"[{ui.TEXT_PRIMARY}]{len(checkpoints)}[/]"
-)
-                for checkpoint in checkpoints[:3]:
-                    sequence = checkpoint.get("last_event_sequence", "?")
-                    token = str(checkpoint.get("resume_token") or "available")
-                    checkpoint_lines.append(
-                        f"[neo.muted]? {escape(str(sequence))} {escape(token[:18])}[/]"
-                    )
+                    f"[neo.muted]· {escape(str(sequence))} {escape(token[:18])}[/]"
+                )
+            elapsed = _rv.fmt_elapsed(time.monotonic() - run.started_at)
             machine = self._machine_state or "unknown"
             calls = str(run.calls) if snapshot.get("model_calls_known") else "unknown"
             token_count = (
                 f"{run.tokens:,}" if snapshot.get("tokens_known") else "unknown"
             )
-            # `elapsed` and `cost` are deliberately NOT computed here any more.
-            # Both were locals feeding the `time` and `cost` rail rows this
-            # round deleted, and leaving the assignments behind would be dead
-            # work on the repaint path - plus two `F841`s that would hide a
-            # real one. The run line still renders both facts; see the block
-            # comment immediately below.
-            # THE RAIL'S METERS, and two of the six rows are GONE.
-            #
-            # `time` and `cost` were deleted from this block, which closes
-            # three of the eight `DUPLICATE_EXEMPT` rows at once - `cost`,
-            # `duration` and `unknown` - because the run line already states
-            # both and VEX-PF-09's audit rendered the same unpriced call as
-            # `cost unknown` on the rail and `unknown cost` on the run line,
-            # one row apart. The run line's copy is REQUIRED (the run line is
-            # the load-bearing live surface and its consumers read it), so the
-            # rail's is the one that goes.
-            #
-            # `calls` and `tokens` STAY, deliberately. They are the two facts
-            # the run line does not carry in the rail's shape, and the
-            # distinction that makes this a decision rather than a purge is
-            # that they render `unknown` - not `0` - whenever the journal
-            # does not carry them. `cost` rendered `$0.000000` for an unpriced
-            # run before this round; `unknown` is the same word the rail
-            # already uses for a fact it cannot establish, so removing the
-            # row removes the lie rather than the fact.
-            #
-            # `mode` and `state` stay: they are the rail's own framing and
-            # the header's is a reserved chip, which `DUPLICATE_PAIRS`
-            # explicitly does NOT treat as a competing pair.
+            cost = ui.fmt_cost(run.cost) if snapshot.get("cost_known") else "unknown"
             status_lines = [
                 f"[neo.muted]mode [/] [neo.accent2]{escape(run.mode)}[/]",
                 f"[neo.muted]state [/] [neo.running]{escape(machine)}[/]",
-                f"[neo.muted]calls [/] [{ui.TEXT_PRIMARY}]{calls}[/]",
-                f"[neo.muted]tokens [/] [{ui.TEXT_PRIMARY}]{token_count}[/]",
+                f"[neo.muted]time [/] [{ui.TEXT_PRIMARY}]{elapsed}[/]",
             ]
+            if not self._layout.context_rail_visible:
+                status_lines.extend([
+                    f"[neo.muted]calls [/] [{ui.TEXT_PRIMARY}]{calls}[/]",
+                    f"[neo.muted]tokens [/] [{ui.TEXT_PRIMARY}]{token_count}[/]",
+                    f"[neo.muted]cost [/] [neo.accent2]{cost}[/]",
+                ])
             # `action`, `files`, and `verify` are DELIBERATELY not repeated
             # here. The plan/agent projection above already states all three
             # in the projection's own vocabulary, and the round-2 audit
@@ -3757,28 +3594,17 @@ class NeoApp(App):
                     # and dropping it is how a waiting run reads as refused.
                     approval_line += f"[neo.muted] - {escape(note[:60])}[/]"
                 status_lines.append(approval_line)
-            # W2.2: the unmapped-kind block is `runview.unmapped_event_lines`,
-            # not a second rendering of the same fact. This block used to clip
-            # the kind list at 44 characters with no reason and no count, so a
-            # run whose vocabulary had outgrown the terminal reported "3
-            # unreadable event(s): model_delta, plan, ret…" and a reader could
-            # not tell a vocabulary gap from a projection bug. The ONE renderer
-            # names both, and this is its only production call site.
-            #
-            # The width handed over is the rail's content width LESS this row's
-            # own visible prefix. Handing over the full rail width was the
-            # first version and it over-reported by 9 columns, so the renderer
-            # believed it had room the compositor then took away - which is how
-            # the label was still ending up as `x1 - un…` on screen.
-            prefix = "journal  "
-            unmapped_lines = _rv.unmapped_event_lines(
-                snapshot,
-                width=max(24, self._rail_measurement("#neo-side")[1] - len(prefix)),
-            )
-            for unmapped_line in unmapped_lines:
+            unmapped_kinds = list(snapshot.get("unmapped_kinds") or [])
+            if unmapped_kinds:
+                # Explicit unknown state: the journal carries events this
+                # build cannot render. Naming them is better than reporting a
+                # clean-looking run we only partially understood.
+                unreadable = "{0} unreadable event(s): {1}".format(
+                    snapshot.get("unmapped_events"),
+                    ", ".join(str(item) for item in unmapped_kinds)[:44],
+                )
                 status_lines.append(
-                    f"[neo.muted]{escape(prefix.strip())}[/] "
-                    f"[neo.warn]{escape(unmapped_line)}[/]"
+                    f"[neo.muted]journal [/] [neo.warn]{escape(unreadable)}[/]"
                 )
             if run.projection.last_error:
                 status_lines.append(
@@ -3954,74 +3780,6 @@ class NeoApp(App):
             if pressure in ("pressuring", "exhausted"):
                 facts["session"].append(f"context {pressure}")
 
-        # -- THE SIX HONEST CONTEXT-BUDGET FIELDS (P3a/W1 T4).
-        #
-        # The pulse above already states the token PERCENTAGE, so this block
-        # deliberately does not repeat it. What it adds is the three questions a
-        # percentage cannot answer:
-        #
-        # * how did the window shrink - CLEARING stale tool output, or
-        #   COMPACTING the conversation? Same tokens reclaimed, completely
-        #   different consequence for the user's own words, so they are two rows
-        #   and never one number.
-        # * what does the summary look like, and did this session ROTATE into a
-        #   child? A compaction that ends a session and opens another is the
-        #   event `cli/lineage.py` exists to make visible.
-        # * what is memory costing this session, and how many proposals are
-        #   waiting for a human?
-        #
-        # `cli/context_budget.py` owns the projection and every absent rule.
-        # ABSENT rows are omitted here rather than rendered as 0, and the
-        # projection's own "N of 6 not measured" line rides along so a reader
-        # sees three rows and knows the other three were not measured rather
-        # than uninteresting.
-        from cli import context_budget as _budget
-
-        try:
-            meter = {}
-            # `_RunState` carries `task_id`, NOT a task dir - it derives
-            # everything else from the trace. So the directory is resolved here
-            # through `interactive._safe_task_dir`, the SAME traversal-guarded
-            # resolver `cli/background.py` and the resume path use, rather than
-            # string-joining a task id onto a root (which is how a hostile id
-            # reaches outside the log root).
-            task_dir = None
-            if run is not None and str(getattr(run, "task_id", "") or ""):
-                task_dir = _iv._safe_task_dir(str(run.task_id), self.log_root)
-            if task_dir is not None:
-                from cli.runview import read_context_meter as _meter
-
-                meter = _meter(Path(str(task_dir)))
-            projection = _budget.budget_projection(
-                pulse=pulse,
-                meter=meter,
-                conversation=self.conversation,
-                log_root=self.log_root,
-                repo_path=self.repo,
-                # The pulse's `context` block carries `fraction`, NOT the two
-                # numbers a percentage needs - so reading tokens/window from it
-                # produced an omitted row for the one field that was always
-                # going to be available. The rail already knows both, from the
-                # run's own token count and the resolved window, and passing
-                # them in is what makes row 1 render.
-                tokens_used=getattr(run, "tokens", None) if run is not None else None,
-                window_tokens=self._context_window_tokens(),
-            )
-            for label, value in _budget.budget_rows(projection):
-                facts["context"].append(f"{label} {value}")
-            if projection.get("absent"):
-                facts["context"].append(
-                    "{n} of {t} context field(s) not measured".format(
-                        n=int(projection["absent"]),
-                        t=int(projection.get("total") or 6),
-                    )
-                )
-        except Exception:
-            # A rail that cannot compute the budget says NOTHING rather than
-            # guessing: a missing block is honest, and the four fields above it
-            # (tokens, cost, pressure, files) are unaffected.
-            pass
-
         # -- modified files: only when the context rail is not already saying it
         if run is not None and not self._layout.context_rail_visible:
             for item in self._file_projection(run).get("file_changes") or []:
@@ -4095,18 +3853,17 @@ class NeoApp(App):
         return 0
 
     def _needs_provider(self) -> bool:
-        """Whether the shell is certain that no provider is connected.
+        """Whether the session lacks usable local provider settings."""
+        return self._provider_model is None
 
-        Certain, not "not connected": if the check cannot run at all, the
-        answer is False, because a Getting-started card shown because we
-        could not look is exactly the clutter this round removes.
-        """
+    def _refresh_provider_model(self) -> None:
+        """Resolve local provider settings once per setup change, without probing."""
         try:
-            from cli import onboard as _ob
-
-            return bool(_ob.needs_onboarding())
+            self._provider_model = _iv._session_configured_model(
+                self.repo, self.state, self.file_config
+            )
         except Exception:
-            return False
+            self._provider_model = None
 
     def _mcp_rows(self) -> List[Dict[str, Any]]:
         """The connector registry rows for this repo. Never raises.
@@ -4193,21 +3950,19 @@ class NeoApp(App):
             )
             gap = _design.rail_block_gap(self._density)
             # The sections are budgeted from what the rail's own blocks LEFT,
-            # after the header, the `status` label, the two block gaps and the
-            # footer. Sections that do not fit are simply not published, so a
+            # after the header, the `status` label, and the block gaps.
+            # Sections that do not fit are simply not published, so a
             # sidebar can never push a row off the rail's bottom edge — the
             # defect `tests/test_cli_tui_layout.py::test_no_rail_region_is_cut_
             # without_saying_so` exists to catch, applied to the new widgets
             # rather than only to the old ones.
-            footer = _design.sidebar_footer(self.repo, self.version)
-            footer_rows = len(footer.lines) if footer.rendered else 0
             block_rows = sum(
                 int(value) for value in (self._rail_allocation or {}).values()
             )
             rail_total = int(self._rail_rows or 0)
             budget = max(
                 0,
-                rail_total - 2 - block_rows - 2 * gap - footer_rows,
+                rail_total - 2 - block_rows - 2 * gap,
             )
             self._sidebar_allocation = side.update_sections(
                 sections,
@@ -4215,7 +3970,6 @@ class NeoApp(App):
                 content_width=width,
                 gap=gap,
             )
-            side.update_footer(footer, content_width=width)
         except Exception:
             return
 
@@ -4264,23 +4018,6 @@ class NeoApp(App):
             out["sidebar"] = (
                 f"sidebar {self._sidebar_mode} ({by_key['sidebar'].keybind})"
             )
-        # The permission mode -- but only when it is NOT the default, by the
-        # SAME rule the two lines above state for density and sidebar: a
-        # statusline row is worth a row only when it announces a deliberate
-        # deviation. `default` is the quiet, asking mode; announcing `[ASK]`
-        # every second is noise. `[YOLO!]`, `[PLAN]` and `[AUTO]` are all
-        # deviations a reader must not miss, and all three render.
-        #
-        # The first version published the mode UNCONDITIONALLY and broke
-        # `tests/test_design_layout.py::test_the_statusline_is_absent_until_it_
-        # has_something_true` in another owner's file, which pins "an idle
-        # shell spends NO row on the statusline". That pin's INTENT -- a
-        # statusline with nothing to say costs nothing -- is right and is
-        # preserved here rather than edited: the mode row is a fact only when
-        # it deviates. `/approval` and `/status` both state the mode
-        # unconditionally, so nothing is unavailable, only un-announced.
-        if _approval_mode_is_deviation(self.state):
-            out["permission"] = _approval_statusline_text(self.state)
         return out
 
     def _render_statusline(self) -> None:
@@ -4607,7 +4344,14 @@ class NeoApp(App):
         # response at all. Fall back to escaped plain text, which always
         # renders. This docstring promised that fallback before it existed.
         try:
-            self.query_one("#neo-body", RichLog).write(text)
+            feed = self.query_one("#neo-body", RichLog)
+            if self.screen_stack[0].has_class("neo-landing"):
+                self.screen_stack[0].remove_class("neo-landing")
+                self._set_hints()
+                if self._first_run_note:
+                    feed.write(_m(self._first_run_note))
+                    self._first_run_note = None
+            feed.write(text)
         except Exception:
             try:
                 fallback = text if not isinstance(text, str) else Text(escape(text))
@@ -4629,18 +4373,47 @@ class NeoApp(App):
         self._diagnostic_lines = cleaned[-80:]
 
     def _print_splash(self, first_launch: bool = True) -> None:
-        """Render the full first-launch hero or a quiet later-launch state."""
-        model = ui.strip_ansi(_iv._session_model_label(self.state, self.file_config))
+        """Render the opening workspace and its available next action."""
+        if first_launch:
+            self._render_welcome()
+            self.screen_stack[0].add_class("neo-landing")
+            composer = self.query_one("#neo-input", Input)
+            composer.placeholder = self._composer_placeholder(composer.value)
+            self._set_hints()
+            return
         state = EmptyState(
-            first_launch=first_launch,
-            version=self.version,
-            repo=self.repo,
-            log_root=self.log_root,
-            model=model,
-            width=self.size.width or 80,
+            first_launch=False,
+            repo=ui.sanitize_text(str(self.repo)),
+            connected=not self._needs_provider(),
         )
         for line in state.lines():
             self.transcript(line)
+
+    def _render_welcome(self) -> None:
+        """Adapt first-use orientation to the height available to the prompt."""
+        state = EmptyState(
+            first_launch=True,
+            repo=ui.sanitize_text(str(self.repo)),
+            connected=not self._needs_provider(),
+            model=self._provider_model or "",
+        )
+        lines = state.lines(
+            compact=self._layout.height < _design.LANDING_MIN_HEIGHT,
+            wide=self._layout.width >= _design.LANDING_MAX_COLUMNS,
+        )
+        self.query_one("#neo-welcome", Static).update(Text("\n").join(lines))
+
+    def _composer_placeholder(self, value: str) -> str:
+        if value:
+            return _commands.argument_hint(value)
+        narrow = self._layout.width < _design.LANDING_HINT_COLUMNS
+        if self.screen_stack and self.screen_stack[0].has_class("neo-landing"):
+            if self._needs_provider():
+                return "Enter to connect a model" if narrow else "Press Enter to connect a model"
+            return "Enter for an example" if narrow else "Describe a task or press Enter for an example"
+        if narrow:
+            return "Describe a task"
+        return _commands.argument_hint(value)
 
     # -- worker-thread safe helpers ---------------------------------------
 
@@ -4690,7 +4463,7 @@ class NeoApp(App):
         character actually lands.
         """
         if str(getattr(event.input, "id", "") or "") == "neo-input":
-            event.input.placeholder = _commands.argument_hint(event.value)
+            event.input.placeholder = self._composer_placeholder(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """Echo input visibly before persistence or dispatch work.
@@ -4700,14 +4473,29 @@ class NeoApp(App):
         which is a different and larger budget than a keystroke. Keeping
         both under one name made the stricter gate unfalsifiable.
         """
+        if event.input.id != "neo-input":
+            return
         started = time.perf_counter()
         line = event.value.strip()
         event.input.value = ""
         self._hist_idx = None
+        is_login = line.lower() in ("/login", "/login global", "/login project")
+        if (is_login or not line) and self.screen_stack[0].has_class("neo-landing"):
+            if is_login:
+                self._handle_line(line)
+            elif self._needs_provider():
+                self._handle_line("/login")
+            else:
+                event.input.value = "/ask Where should I start in this repository?"
+                event.input.cursor_position = len(event.input.value)
+            return
         if not line:
             return
         self.transcript(
-            f"[neo.accent]neo[/][neo.muted] {ui.GLYPHS['prompt']}[/] {escape(line)}"
+            Text.assemble(
+                (f"neo {ui.GLYPHS['prompt']} ", f"bold {ui.ACCENT_TEXT}"),
+                (ui.sanitize_text(line), f"bold {ui.TEXT_PRIMARY}"),
+            )
         )
         self.ui_metrics.observe("submit_echo_ms", started)
         if isinstance(self.conversation, dict):
@@ -4973,42 +4761,6 @@ class NeoApp(App):
     #: return value threaded through all four is a second thing to forget.
     _review_handled: bool = False
 
-    def _review_config(self) -> Dict[str, Any]:
-        """The run config `cli.review` reads `review_diff_style` from.
-
-        `NeoApp`'s config IS ``self.file_config`` (see ``__init__`` and the
-        three ``/settings`` reload sites). There is deliberately no
-        ``_settings()`` method on this class: an attribute and a method that
-        look the same are two answers to "what is the config", and the one
-        that was wrong shipped as an inert mount.
-
-        Returned as a plain ``dict`` so a caller cannot mutate the shell's own
-        config through the value `cli.review` holds, and ``None`` degrades to
-        ``{}`` because every key is read BY PRESENCE.
-        """
-        try:
-            return dict(getattr(self, "file_config", None) or {})
-        except Exception:
-            return {}
-
-    def _review_unavailable(self, exc: BaseException) -> bool:
-        """Say WHY the review could not be read, then decline.
-
-        The bare ``except: return False`` this replaces is the shape that made
-        the broken `_settings()` call invisible for a whole wave: an exception
-        became "review declined", and declining is a legitimate answer for a
-        verb review does not own, so the transcript showed the historical diff
-        and nothing anywhere said the real surface had failed. Declining is
-        still the right BEHAVIOUR - a broken review backend must not take a
-        working ``/diff`` down with it - but it is no longer SILENT.
-        """
-        self.transcript(
-            "[neo.warn]review unavailable[/]"
-            f"[neo.muted] ({type(exc).__name__}: "
-            f"{escape(str(exc)[:160])}); showing the plain diff[/]"
-        )
-        return False
-
     def _review_surface(self, argument: str, *, in_flight: bool) -> bool:
         """Ask `cli.review` to answer this `/diff` line, and render its receipt.
 
@@ -5036,31 +4788,17 @@ class NeoApp(App):
         except Exception:
             return False
 
-        # ONE settings accessor, read ONCE. `NeoApp` has no `_settings()`
-        # method - its config is `self.file_config` - so the two `dict(self.
-        # _settings() or {})` calls this shipped with raised `AttributeError`,
-        # which the `except` below turned into "review declined". The TUI's
-        # `/diff` therefore rendered the HISTORICAL diff and the entire
-        # review surface (per-file verdicts, per-hunk accept/reject, the
-        # hash-verified restore) was unreachable from the one shell that has
-        # a modal for it. Caught by DRIVING the surface, not by reading it:
-        # every AST gate passed, because the call site is textually correct.
-        review_config = self._review_config()
-
         verb, argument = self._split_review_verb(argument)
         if verb:
-            try:
-                result = _review.review_command(
-                    task_dir,
-                    self.repo,
-                    argument,
-                    verb=verb,
-                    in_flight=bool(in_flight),
-                    config=review_config,
-                    width=self._layout.width,
-                )
-            except Exception as exc:
-                return self._review_unavailable(exc)
+            result = _review.review_command(
+                task_dir,
+                self.repo,
+                argument,
+                verb=verb,
+                in_flight=bool(in_flight),
+                config=dict(self._settings() or {}),
+                width=self._layout.width,
+            )
             if not result.get("handled"):
                 return False
             self._review_handled = True
@@ -5075,11 +4813,11 @@ class NeoApp(App):
             document = _review.build_review(
                 task_dir,
                 self.repo,
-                config=review_config,
+                config=dict(self._settings() or {}),
                 width=self._layout.width,
             )
-        except Exception as exc:
-            return self._review_unavailable(exc)
+        except Exception:
+            return False
         expanded = [document.path()] if str(argument or "").strip() else []
         rendered = _review.render_review(
             document, width=self._layout.width, expanded=expanded
@@ -5156,11 +4894,17 @@ class NeoApp(App):
         if not value:
             self.transcript("[neo.muted]no diff from the last run[/]")
             return
-        lines = [Text(line) for line in str(value).splitlines()]
+        lines = str(value).splitlines()
         if not lines:
             self.transcript("[neo.muted]the diff is empty[/]")
             return
-        screen = _TraceDetailScreen("diff detail", lines)
+
+        def fetch(page: _a11y.Page) -> List[Text]:
+            return ui.diff_render_lines(
+                [ui.sanitize_text(line) for line in page.window(lines)]
+            )
+
+        screen = _TraceDetailScreen("diff detail", [], total=len(lines), fetch=fetch)
         self.push_screen(screen)
 
     def _current_diff(self) -> str:
@@ -5501,6 +5245,11 @@ class NeoApp(App):
             # the delegated handler. Both facts are kept so a reader can
             # see which handler decided.
             self.last_command["delegated_from"] = delegated_surface
+        if resolution.command.lstrip("/") in {
+            "auth", "connect", "login", "logout", "model", "repo", "settings"
+        }:
+            self._refresh_provider_model()
+            self._render_header()
         self._set_hints()
 
     def _delegate_shared_command(self, line: str) -> None:
@@ -5689,45 +5438,6 @@ class NeoApp(App):
                 self.transcript(f"[neo.error]doctor failed:[/] {escape(str(exc))}")
             return
 
-        if cmd in ("/approval",):
-            # Delegates to `cli.interactive.run_subcommand` -- the SAME
-            # dispatcher and the SAME receipt the REPL renders -- rather than
-            # re-implementing the five verbs here. Two renderers of one
-            # permission surface is how a TUI user and a REPL user end up
-            # believing different things about what the model can do.
-            rest = (
-                line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
-            )
-            try:
-                spec = _commands.command_spec("/approval")
-                receipt = _iv.run_subcommand(
-                    spec,
-                    rest,
-                    state=self.state,
-                    log_root=self.log_root,
-                    say=self.transcript,
-                )
-            except Exception as exc:
-                self.transcript(
-                    f"[neo.warn]/approval failed: {escape(type(exc).__name__)}[/]"
-                )
-                return
-            if receipt is None:
-                self.transcript("[neo.warn]/approval has no handler in this shell[/]")
-                return
-            # Every line is PLAIN and is escaped here. `/approval mode` renders
-            # the literal markers `[PLAN]`/`[ASK]`, which a markup parser would
-            # read as a style tag and DELETE -- so the mode this card reports
-            # would be the one thing missing from it.
-            tone = "neo.ok" if receipt.get("ok") else "neo.warn"
-            for row in receipt.get("lines") or ():
-                self.transcript(f"[{tone}]{escape(str(row))}[/]")
-            if not receipt.get("ok"):
-                self.transcript(
-                    f"[neo.muted]{escape(str(_commands.command_usage(spec)))}[/]"
-                )
-            return
-
         if cmd in ("/checkpoints",):
             self._open_checkpoints_screen(
                 line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
@@ -5780,34 +5490,6 @@ class NeoApp(App):
                 line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
             )
             low_rest = rest.lower()
-            # THE REVIEW VERBS ARE ASKED FIRST, and this ordering is the
-            # PARITY contract with the REPL, not a preference. The per-file
-            # branch below treats ANY first word as a FILE PATH, so
-            # `/diff accept mathutil.py#1` parsed `accept mathutil.py#1` as a
-            # filename and answered "no diff recorded for accept
-            # mathutil.py#1" - per-hunk verdicts were unreachable from BOTH
-            # shells while `cli/review.py`'s 104KB and this wave's whole
-            # per-hunk work sat behind a one-line misparse. Found by DRIVING
-            # `/diff accept <file>#1` through the real dispatcher; every AST
-            # gate passed, because the call site was textually correct and
-            # merely unreachable.
-            #
-            # `cli.review` DECLINES anything it does not own, so the
-            # historical per-file, `undo` and bare-`all` forms below stay
-            # byte-identically reachable. One dispatcher, two shells: a TUI
-            # reviewer and a REPL reviewer cannot decide differently.
-            _diff_review = self._split_review_verb(rest)
-            if _diff_review[0]:
-                verb, _tail = _diff_review
-                if in_flight:
-                    self.transcript(
-                        f"[neo.warn]{verb} is unavailable while a run is active[/]"
-                    )
-                    self._mark_handler_result("refused", 2)
-                    return
-                self._review_surface(rest, in_flight=in_flight)
-                if self._review_handled:
-                    return
             if low_rest == "detail":
                 self._open_diff_detail()
                 return
@@ -5929,35 +5611,6 @@ class NeoApp(App):
                 line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else "",
                 in_flight,
             )
-            return
-
-        if cmd in ("/memory", "/lineage", "/tree", "/clone"):
-            rest = line.split(None, 1)[1].strip() if len(line.split(None, 1)) > 1 else ""
-            if in_flight and cmd in ("/tree", "/clone"):
-                self.transcript(
-                    "[neo.warn]wait for the run to finish before changing the tree[/]"
-                )
-                return
-            canonical = (
-                _commands.command_spec("/tree") if cmd == "/clone" else _commands.command_spec(cmd)
-            )
-            receipt = _iv.run_subcommand(
-                canonical, rest, state=self.state, log_root=self.log_root
-            )
-            if receipt is None:
-                self.transcript(f"[neo.muted]{cmd} has no handler in this shell[/]")
-                return
-            for row in receipt.get("lines") or ():
-                self.transcript(f"[neo.muted]{escape(str(row))}[/]")
-            child = str(
-                (receipt.get("payload") or {}).get("fork", {}).get("child_session_id") or ""
-            )
-            if child and cmd in ("/tree", "/clone"):
-                # A fork made through the TREE surface does not rebind the live
-                # conversation; `/fork` is the door that does that. Saying so is
-                # what stops the two from meaning different things under one
-                # identical receipt.
-                self.transcript(f"[neo.muted]open it with:[/] /resume {escape(child)}")
             return
 
         if cmd in ("/import",):
@@ -6285,11 +5938,19 @@ class NeoApp(App):
             # the TUI half of the wizard (no new auth code): the stepped
             # modal; _onboard_done reloads the chain + repaints.
             try:
+                from cli.onboard import configured_preset
+
+                base = self.file_config.get("api_base") or self.file_config.get("base_url")
                 self.push_screen(
-                    _OnboardScreen(model_tier=rest or "global"), self._onboard_done
+                    _OnboardScreen(
+                        model_tier=rest or "global",
+                        provider_hint=configured_preset(self.file_config.get("provider"), base),
+                        model_hint=str(self.file_config.get("model") or ""),
+                    ),
+                    self._onboard_done,
                 )
             except Exception:
-                self.transcript("[neo.muted](login unavailable)[/]")
+                self.transcript("[neo.error]Could not open setup. Run `neo login` from PowerShell.[/]")
             return
 
         if cmd in ("/logout",):
@@ -6490,7 +6151,6 @@ class NeoApp(App):
             if in_flight:
                 self.transcript("[neo.warn]/cancel the active run before /quit[/]")
                 return
-            self._exit_code = 0
             self.transcript("[neo.muted]bye[/]")
             self.exit()
             return
@@ -7173,20 +6833,7 @@ class NeoApp(App):
         self.push_screen(_SessionsScreen(sessions, query), self._sessions_chosen)
 
     def _fork_command(self, rest: str, in_flight: bool) -> None:
-        """`/fork [turn-id]` — fork, and disclose the working-tree isolation.
-
-        Delegates to `cli.lineage.tree_command`, which is what the REPL's
-        `/fork` calls. This used to be a SECOND implementation, and it had the
-        same defect the REPL one had: it announced a fork and said nothing
-        about whether a second working tree was created. A fork IS a new
-        working tree, so two conversations diverging over one writable checkout
-        read as two independent copies when they are not one.
-
-        The disclosure block comes from `lineage.fork_isolation_lines`, and
-        `lineage.assert_the_disclosure_cannot_be_skipped` refuses a receipt
-        carrying no isolation verdict - so this shell cannot render a fork
-        without saying which of the three things happened.
-        """
+        """/fork [turn-id] — fork this conversation with a new session id."""
         if in_flight:
             self.transcript("[neo.warn]wait for the run to finish before forking[/]")
             return
@@ -7194,40 +6841,27 @@ class NeoApp(App):
             self.transcript("[neo.muted]no conversation to fork yet[/]")
             return
         token, _flags = _iv._session_arg(rest)
-        from cli import lineage as _lineage
-
-        receipt = _lineage.tree_command(
-            "fork",
-            token or "",
-            repo_path=self.repo,
-            log_root=self.log_root,
-            session_id=str(self.conversation.get("session_id") or ""),
-        )
-        for row in receipt.get("lines") or ():
-            self.transcript(f"[neo.muted]{escape(str(row))}[/]")
-        if not receipt.get("ok"):
-            return
-        fork = (receipt.get("payload") or {}).get("conversation") or {}
-        self.conversation = fork
-        self.state["conversation"] = fork
         try:
-            from cli.session import save_session
+            from cli.session import fork_session, save_session
 
+            fork = fork_session(
+                self.log_root,
+                str(self.conversation.get("session_id") or ""),
+                self.repo,
+                at_turn_id=token or None,
+            )
+            self.conversation = fork
+            self.state["conversation"] = fork
             save_session(self.log_root, fork)
-        except Exception:
-            pass
-        # "forked" is kept deliberately - `tests/test_ceiling03_sessions.py`
-        # pins it, and the pin is right: a receipt that describes isolation
-        # without ever saying the fork happened is a receipt about a
-        # possibility.
+        except Exception as exc:
+            self.transcript(f"[neo.error]fork failed:[/] {escape(str(exc))}")
+            return
         self.transcript(
-            f"[neo.ok]forked[/] [neo.muted]{escape(str(fork.get('session_id') or ''))}[/]"
+            f"[neo.ok]forked[/] [neo.muted]{escape(str(fork.get('session_id')))} "
+            f"· {len(fork.get('turns') or [])} turns copied · diverges from "
+            f"{escape(str(fork.get('parent_session_id') or 'the parent'))}[/]"
         )
-        parent = str(fork.get("parent_session_id") or "")
-        if parent:
-            self.transcript(f"[neo.muted]go back with:[/] /resume {escape(parent)}")
-
-
+        self.transcript("[neo.muted]the parent conversation is untouched[/]")
 
     def _import_command(self, rest: str, in_flight: bool) -> None:
         """/import <export.json> [--overwrite] — adopt a session export."""
@@ -7642,6 +7276,7 @@ class NeoApp(App):
         """Show a stable skeleton until the journal publishes a task id."""
         self._pending_run_text = f"* {verb} · waiting for task journal · /cancel"
         self._render_run()
+        self._set_hints()
         # A new run starts a new announcement history: the gate is reset
         # here rather than at finish, so a run that never publishes a
         # task id (a refusal, an immediate error) still announces, and so
@@ -7851,6 +7486,8 @@ class NeoApp(App):
             "mcp": "connector",
         }
         self._dispatched_mode = mode_aliases.get(reported_mode, "fix")
+        self._completion_rendered.discard(task_id)
+        self.transcript(f"[neo.running]Resuming {escape(task_id)}[/]")
         self._worker_thread = threading.Thread(
             target=self._resume_worker, args=(task_id,), daemon=True
         )
@@ -8055,31 +7692,20 @@ class NeoApp(App):
             }
             if matching is not None:
                 return True, kernel_scopes.get(matching.scope, "once")
-            body = [
-                Text(
-                    ui.strip_ansi(
-                        f"{tool}: {json.dumps(arguments, ensure_ascii=False)[:220]}"
-                    )
-                )
-            ]
-            if effect:
-                body.append(Text(ui.strip_ansi(effect)[:400], style=ui.TEXT_SECONDARY))
+            title, body = _typed_approval_preview(tool, arguments, effect)
             self._pending_prompt_body = body
             answer = self._prompt_modal(
-                f"allow {tool.upper()}? [y=once s=session p=path c=command n=reject] ",
+                title,
                 timeout_s=request.timeout_s,
+                approval_choices=(
+                    "y Once · s Session · p Path · c Command · n Reject"
+                    "\nEnter submits · Tab focuses preview · Esc rejects"
+                ),
             )
             if answer is None and self._prompt_timed_out:
-                # P2/W2: the deadline line goes through the ONE permission
-                # renderer. It used to be hand-rolled, and the same event was
-                # spelled three ways across this file -- which is how a
-                # rejection came to render in `neo.warn` here and
-                # `neo.error` two hundred lines up.
-                self._print_permission(
-                    "ask_timed_out",
-                    effect=f"{tool}: {effect}"[:200],
-                    tool=tool,
-                    mode=self._approval_mode(),
+                self._thread_log(
+                    f"[neo.warn]no answer for {escape(tool.upper())} before its "
+                    "deadline — the call was NOT approved[/]"
                 )
                 return False, "once"
             approved, scope = _commands.approval_from_answer(answer, scoped=True)
@@ -8087,12 +7713,7 @@ class NeoApp(App):
                 policy.record(request, scope)
                 self._thread_log(f"[neo.ok]approval scope: {escape(scope)}[/]")
                 return True, kernel_scopes.get(scope, "once")
-            self._print_permission(
-                "ask_denied",
-                effect=f"{tool}: {effect}"[:200],
-                tool=tool,
-                mode=self._approval_mode(),
-            )
+            self._thread_log(f"[neo.warn]rejected {escape(tool.upper())} — skipped[/]")
             return False, "once"
         except Exception:
             return False, "once"
@@ -8152,12 +7773,9 @@ class NeoApp(App):
             )
             if answer is None:
                 if self._prompt_timed_out:
-                    # P2/W2: the same ONE renderer as the kernel path above.
-                    self._print_permission(
-                        "ask_timed_out",
-                        effect=f"{tool}: {preview}"[:200],
-                        tool=tool,
-                        mode=self._approval_mode(),
+                    self._thread_log(
+                        f"[neo.warn]no answer for {escape(tool.upper())} before "
+                        "its deadline — the call was NOT approved[/]"
                     )
                 return False
             approved, scope = _commands.approval_from_answer(answer, scoped=True)
@@ -8165,15 +7783,7 @@ class NeoApp(App):
                 policy.record(view, scope)
                 self._thread_log(f"[neo.ok]approval scope: {escape(scope)}[/]")
                 return True
-            # P2/W2: and the rejection, which used to render `tool.upper()`
-            # UNESCAPED into rich markup -- the one place in this file where a
-            # tool name from a manifest could reach a markup parser.
-            self._print_permission(
-                "ask_denied",
-                effect=f"{tool}: {preview}"[:200],
-                tool=tool,
-                mode=self._approval_mode(),
-            )
+            self._thread_log(f"[neo.warn]rejected {tool.upper()} — skipped[/]")
             return False
         except Exception:
             return False
@@ -8296,7 +7906,11 @@ class NeoApp(App):
         return _ctx()
 
     def _prompt_modal(
-        self, prompt: str, *, timeout_s: Optional[float] = None
+        self,
+        prompt: str,
+        *,
+        timeout_s: Optional[float] = None,
+        approval_choices: str = "",
     ) -> Optional[str]:
         """Blocking input() on a backend thread -> modal on the UI thread.
 
@@ -8322,7 +7936,7 @@ class NeoApp(App):
         done = threading.Event()
         answer: Dict[str, Any] = {"value": None}
         self._prompt_timed_out = False
-        is_confirm = "y/n" in prompt.lower().replace(" ", "")
+        is_confirm = bool(approval_choices) or "y/n" in prompt.lower().replace(" ", "")
         # the modal body: lines the backend declared via _PROMPT_BODY
         # (plan steps / diff), else whatever the live capture holds.
         body = getattr(self, "_pending_prompt_body", None) or []
@@ -8341,16 +7955,18 @@ class NeoApp(App):
                     # transcript (new output) as well as the region. A
                     # "waiting for approval" chip names neither what is
                     # being asked nor how to answer it.
-                    self._announce(
-                        ("approval", str(prompt)[:200]),
-                        _a11y.announce_approval(prompt, (body[0] if body else "")),
-                        transcript=True,
+                    spoken = (
+                        f"{prompt} Type y then Enter to allow once. Escape rejects."
+                        if approval_choices
+                        else _a11y.announce_approval(prompt, (body[0] if body else ""))
                     )
+                    self._announce(("approval", str(prompt)[:200]), spoken, transcript=True)
                     self.push_screen(
                         _ConfirmScreen(
                             prompt,
                             list(body),
-                            _confirm_default(prompt),
+                            "n" if approval_choices else _confirm_default(prompt),
+                            hint=approval_choices,
                         ),
                         _done,
                     )
@@ -8541,7 +8157,7 @@ class NeoApp(App):
         facts = self._result_facts(task_id, mode)
         self.transcript(ResultCard(task_id=task_id, mode=mode, facts=facts).render())
         self._render_recovery(task_id, facts)
-        self._announce_outcome(task_id, facts)
+        self._announce_outcome(task_id, {**facts, "mode": mode})
 
     def _announce_outcome(self, task_id: str, facts: Mapping[str, Any]) -> str:
         """Announce a finished run in words, reusing the card's own verdict.
@@ -8566,6 +8182,14 @@ class NeoApp(App):
         status = _rv.effective_terminal_status(
             str(data.get("status") or "unknown"), evidence
         )
+        if _rv.is_read_only_answer(str(data.get("mode") or ""), status, data):
+            self._settled_outcome_task = str(task_id)
+            return self._announce(
+                ("finished", str(task_id)),
+                "Answer ready.",
+                transcript=True,
+                visible=False,
+            )
         verified = _rv.status_is_verified(status)
         # A zero cost is announced as nothing, not as "$0.000000": a
         # six-decimal zero in a SPOKEN sentence is noise, and R2-17 already
@@ -8801,7 +8425,28 @@ class NeoApp(App):
         task_dir = self.log_root / run.task_id
         saw_edit = False
         for entry in entries:
-            self.transcript(feed_line(entry))
+            if run.mode in {"ask", "question", "build", "debug"} and (
+                entry.event_kind in {
+                    "task_start",
+                    "task_end",
+                    "result",
+                    "strategy_selected",
+                    "session_context",
+                    "context",
+                    "context_built",
+                    "turn_started",
+                    "checkpoint_saved",
+                }
+                or (entry.event_kind == "tool_call" and entry.detail == "FINISH")
+                or (entry.event_kind == "permission_decision" and entry.detail == "allow")
+            ):
+                continue
+            self.transcript(
+                Text.assemble(
+                    (f"  {FEED_GLYPHS.get(entry.category, '*')} ", feed_style(entry)),
+                    (ui.sanitize_text(entry.summary), ui.TEXT_SECONDARY),
+                )
+            )
             if entry.category == "diff":
                 saw_edit = True
         if saw_edit:
@@ -8892,23 +8537,11 @@ class NeoApp(App):
                 if settled["decision"] in {"approved", "rejected", "timeout"}:
                     # The gate already resolved this request (possibly in
                     # another surface, or by its own deadline).
-                    #
-                    # P2/W2: every word of this comes from
-                    # cli.permission_ui, the ONE permission renderer, so the
-                    # TUI and the REPL cannot disagree and a timeout cannot be
-                    # spelled like a rejection. The previous version branched
-                    # only on `timeout` and rendered the OTHER two outcomes as
-                    # silence -- a gate somebody else already decided was
-                    # invisible here, which is the "a permission dialog that
-                    # renders nothing is a user staring at a dead terminal"
-                    # defect.
-                    self._print_permission(
-                        _commands_outcome_for_gate(settled["decision"]),
-                        effect=view_summary_for(req),
-                        tool="approval",
-                        mode=self._approval_mode(),
-                        extra=(f"task: {task_id}",),
-                    )
+                    if settled["decision"] == "timeout":
+                        self._thread_log(
+                            "[neo.warn]the approval request expired before a "
+                            "decision arrived — the diff was NOT applied[/]"
+                        )
                     self._approval_handled.add(task_id)
                     return
                 view = _commands.approval_request_view(req)
@@ -8932,11 +8565,9 @@ class NeoApp(App):
                 if answer is None:
                     self._approval_handled.discard(task_id)
                     if self._prompt_timed_out:
-                        self._print_permission(
-                            "gate_timeout",
-                            effect=view.effect_summary(),
-                            tool="approval",
-                            mode=self._approval_mode(),
+                        self._thread_log(
+                            "[neo.warn]no answer before the approval deadline — "
+                            "the diff was NOT applied[/]"
                         )
                     return
                 approve = answer.strip().lower() in ("y", "yes")
@@ -8946,62 +8577,21 @@ class NeoApp(App):
                     return
                 # Report the DECISION, not the run's outcome: the gate applies
                 # a diff only if the run's own verification passes, and this
-                # surface cannot observe that. That sentence is an EXTRA note
-                # on the shared receipt rather than a second renderer.
-                self._print_permission(
-                    "ask_granted" if approve else "ask_denied",
-                    effect=view.effect_summary(),
-                    tool="approval",
-                    mode=self._approval_mode(),
-                    extra=(
-                        "the gate applies the diff only if the run's own "
-                        "verification passes",
-                    ),
+                # surface cannot observe that.
+                self._thread_log(
+                    f"[neo.{'ok' if approve else 'error'}]"
+                    f"{'approved' if approve else 'rejected'}[/] — "
+                    + (
+                        "recorded for the gate; the diff is applied only if the "
+                        "run's verification passes"
+                        if approve
+                        else "the gate will not apply the diff"
+                    )
                 )
                 self._approval_handled.discard(task_id)
                 stop.wait(0.1)
                 continue
             stop.wait(1.0)
-
-    def _approval_mode(self) -> str:
-        """Return the permission mode the status rail is currently showing.
-
-        Read from the rail's own resolution rather than computed a second time,
-        so the mode named on a permission receipt is the mode the reader can
-        see on screen. Two resolvers would be two answers, and the wrong one is
-        the one that sends somebody to change a mode that was not the cause.
-
-        Returns ``""`` on any failure. A receipt with no mode is incomplete but
-        honest; a receipt with a WRONG mode sends the reader somewhere useless.
-        """
-        try:
-            from cli.approval_modes import resolve_mode
-
-            mode, _reason = resolve_mode(self._review_config())
-            return mode
-        except Exception:
-            return ""
-
-    def _print_permission(self, outcome: str, **kwargs: Any) -> None:
-        """Render one permission receipt into the transcript, via the ONE renderer.
-
-        ``cli.permission_ui`` owns the wording, the status, the exit code, the
-        sanitiser, and the refusal/timeout/floor distinctions. This method owns
-        only the TUI's TONE, and derives it from the receipt's own ``decision``
-        and ``timed_out`` fields rather than from the outcome word -- which is
-        what stops a timeout and a rejection landing in the same colour, the
-        defect the hand-rolled strings this replaced had (a rejection was
-        ``neo.error`` here and ``neo.warn`` in the agent approver above).
-        """
-        from cli import permission_ui as _pui
-
-        receipt = _pui.render(outcome, **kwargs)
-        tone = "neo.ok" if receipt.decision == "allowed" else "neo.error"
-        if receipt.timed_out:
-            tone = "neo.warn"
-        for line in receipt.lines:
-            self._thread_log(f"[{tone}]{line}[/]")
-        return None
 
     # -- keyboard actions ---------------------------------------------------
 
@@ -9390,6 +8980,32 @@ class NeoApp(App):
             kn(ident, KeyboardInterrupt)
         except Exception:
             pass
+
+
+def _typed_approval_preview(
+    tool: str, arguments: Mapping[str, Any], effect: str
+) -> Tuple[str, List[Text]]:
+    """Describe an edit's proposed replacement without reading or changing the file."""
+    old = arguments.get("old_string")
+    new = arguments.get("new_string")
+    if tool == "edit" and isinstance(old, str) and isinstance(new, str):
+        path = ui.sanitize_text(str(arguments.get("path") or ""))[:160]
+        removed = ui.sanitize_text(old)
+        added = ui.sanitize_text(new)
+        lines = [f"--- a/{path}", f"+++ b/{path}"]
+        lines.extend(f"-{line}" for line in removed.splitlines())
+        lines.extend(f"+{line}" for line in added.splitlines())
+        body = _diff_body("\n".join(line[:320] for line in lines[:120]))
+        if len(lines) > 120 or any(len(line) > 320 for line in lines[:120]):
+            body.insert(
+                0,
+                Text("Preview shortened. Esc rejects the proposed edit.", style=ui.WARNING),
+            )
+        return f"Apply edit to {path}?", body
+    body = [Text(ui.sanitize_text(json.dumps(arguments, ensure_ascii=False))[:220])]
+    if effect:
+        body.append(Text(ui.sanitize_text(effect)[:400], style=ui.TEXT_SECONDARY))
+    return f"Allow {ui.sanitize_text(tool).upper()}?", body
 
 
 def _diff_body(diff: str) -> List[Text]:
@@ -10118,69 +9734,6 @@ class _DiffFileScreen(ModalFrame[None]):
                 row += 1
 
 
-class _RefusalScreen(ModalFrame[None]):
-    """A refusal the reader can act on, and nothing else.
-
-    A second `neo` on one repository is a refusal, and this is what it looks
-    like. The lines come from `shared.instance_guard.describe_instance`,
-    which is the single authority for "who holds it, how long, what they
-    were running, and the way out" - the screen adds no wording of its own,
-    because two wordings of a refusal are two chances to be wrong.
-
-    The exit code is 3 (`environment_error`). `cli/exit_codes.EXIT_CODES`
-    already had the shape and `cli/UNMOUNTED.md` recorded the choice as a
-    decision P1.2 had to make; a second instance is closest to
-    `environment_error` rather than `usage_error` (the command line is
-    fine) or `task_failure` (nothing ran).
-    """
-
-    CSS = """
-    _RefusalScreen {
-        align: center middle;
-    }
-    #refusal-box {
-        width: 80%;
-        max-width: 96;
-        height: auto;
-        padding: 1 2;
-        background: $surface;
-        border: round $neo-error;
-    }
-    #refusal-title {
-        color: $neo-error;
-        text-style: bold;
-    }
-    #refusal-body {
-        height: auto;
-    }
-    """
-
-    BINDINGS: ClassVar[list] = [
-        Binding("escape,q", "dismiss(None)", "close", show=True),
-    ]
-
-    def __init__(self, lines: List[str]) -> None:
-        super().__init__()
-        self._lines = list(lines or [])
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="refusal-box"):
-            yield Static("another neo holds this repository", id="refusal-title")
-            # markup=False: a repository path may contain `[`, and these
-            # lines carry a path. `escape` on the way in is the other half.
-            yield RichLog(id="refusal-body", markup=False, wrap=True)
-            yield Static("esc or q to close", id="refusal-hint")
-
-    def on_mount(self) -> None:
-        super().on_mount()
-        try:
-            body = self.query_one("#refusal-body", RichLog)
-        except Exception:
-            return
-        for line in self._lines:
-            body.write(Text(ui.sanitize_text(escape(str(line)))))
-
-
 class _QueueLineView(list):
     """A list of the pending command LINES that WRITES THROUGH to the queue.
 
@@ -10354,7 +9907,7 @@ class _ReviewScreen(ModalFrame[None]):
         height: auto;
         max-height: 86%;
         padding: 1 2;
-        background: $neo-panel;
+        background: $surface;
         border: round $neo-accent;
     }
     #review-title {
@@ -10366,7 +9919,7 @@ class _ReviewScreen(ModalFrame[None]):
         max-height: 34;
     }
     #review-hint {
-        color: $neo-secondary;
+        color: $neo-muted;
     }
     """
 
@@ -10827,6 +10380,7 @@ class _TraceDetailScreen(ModalFrame[None]):
                 # stops appearing.
                 max_lines=400,
                 min_width=0,
+                auto_scroll=False,
             )
             yield Static("", id="trace-page")
             yield Static("esc close", id="trace-hint")
@@ -10913,29 +10467,47 @@ class _PaletteScreen(CommandPaletteFrame):
         max-height: 80%;
         padding: 1 1;
         background: $surface;
-        border: round $neo-accent;
+        border: none;
+    }
+    #palette-title {
+        color: $neo-text;
+        text-style: bold;
     }
     #palette-input {
-        border: round $neo-accent;
+        border: none;
+        height: 1;
+        background: $neo-panel-hover;
+        padding: 0 1;
         margin-bottom: 1;
     }
+    #palette-input:focus {
+        border: none;
+        background-tint: $neo-panel-hover 0%;
+    }
     #palette-list {
-        height: auto;
-        max-height: 16;
+        height: 1fr;
+        border: none;
+        padding: 0;
         background: $surface;
     }
+    #palette-list:focus {
+        border: none;
+    }
+    #palette-list > .option-list--option-highlighted {
+        background: $neo-panel-hover;
+        color: $neo-text;
+    }
     #palette-hint {
-        color: $neo-secondary; /* text-secondary (design token), not a random grey */
+        color: $neo-secondary;
         margin-top: 1;
+        height: 1;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     """
 
-    _KIND_STYLE: ClassVar[Dict[str, str]] = {
-        "command": ui.TEXT_PRIMARY,
-        "session": ui.ACCENT_TEXT,
-        "file": ui.TEXT_SECONDARY,
-    }
     _MAX_RESULTS = 200
+    _KEY_HINT = "Up/Down navigate   Enter select   Esc close"
 
     def __init__(self, entries: List[Dict[str, Any]]) -> None:
         super().__init__()
@@ -10945,14 +10517,13 @@ class _PaletteScreen(CommandPaletteFrame):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="palette-box"):
+            yield Static("Quick open", id="palette-title")
             yield Input(
-                placeholder="fuzzy search commands · sessions · files",
+                placeholder="Search commands, sessions, and files",
                 id="palette-input",
             )
             yield OptionList(id="palette-list")
-            yield Static(
-                "tab focus · ↑/↓ select · enter run · esc close", id="palette-hint"
-            )
+            yield Static(self._KEY_HINT, id="palette-hint")
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -10978,7 +10549,7 @@ class _PaletteScreen(CommandPaletteFrame):
         later. Re-filters with the current query so a half-loaded
         palette still ranks correctly."""
         self._files_pending = False
-        if not files or not self.is_attached:
+        if not files:
             return
         self._entries.extend(
             {
@@ -10990,10 +10561,8 @@ class _PaletteScreen(CommandPaletteFrame):
             }
             for rel in files
         )
-        try:
+        if self.is_mounted:
             self._refilter(self.query_one("#palette-input", Input).value)
-        except Exception:
-            self._refilter("")
 
     def _rank(self, query: str) -> List[Dict[str, Any]]:
         """Fuzzy-ranked entries for `query`. Commands are boosted to the
@@ -11014,6 +10583,7 @@ class _PaletteScreen(CommandPaletteFrame):
         lst = self.query_one("#palette-list", OptionList)
         lst.clear_options()
         opts: List[Option] = []
+        columns = min(70, max(12, self.size.width - 10))
         tokens = ui.active_tokens()
         kind_styles = {
             "command": tokens["text_primary"],
@@ -11022,15 +10592,21 @@ class _PaletteScreen(CommandPaletteFrame):
         }
         for i, e in enumerate(self._visible):
             style = kind_styles.get(e.get("kind", "command"), tokens["text_primary"])
-            prompt = Text()
-            prompt.append(f"{e['label']}  ", style=style)
+            label = ui.strip_ansi(str(e["label"]))
+            prompt = Text(no_wrap=True, overflow="ellipsis")
+            prompt.append(label, style=f"bold {style}")
             hint = e.get("hint", "")
             if hint:
-                prompt.append(hint[:60], style=ui.TEXT_SECONDARY)
+                prompt.append(" " * max(2, 19 - prompt.cell_len))
+                prompt.append(ui.strip_ansi(str(hint)), style=ui.TEXT_SECONDARY)
+            prompt.truncate(columns, overflow="ellipsis")
             # positional id: labels can legitimately repeat (a file
             # named like a command), and a duplicate Option id raises
             opts.append(Option(prompt, id=str(i)))
         lst.add_options(opts)
+        self.query_one("#palette-hint", Static).update(
+            self._KEY_HINT if opts else "No matches. Try a command or file name."
+        )
         if opts:
             try:
                 lst.highlighted = 0
@@ -11041,8 +10617,9 @@ class _PaletteScreen(CommandPaletteFrame):
         self._refilter(event.value)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        event.input.value = ""  # don't let the empty box re-fire
-        self._choose()
+        event.stop()
+        if self._visible:
+            self._choose()
 
     def _choose(self) -> None:
         if not self._visible:
@@ -11114,7 +10691,7 @@ def run_tui(
     """Entry point for `neo` (no args, TTY): launch the full-screen app.
 
     Assumes a TTY with ANSI (cli.main checks before dispatching here).
-    Returns a process exit code (0/130).
+    Returns the application's process exit code.
     """
     from cli.neoconfig import ensure_first_run, maybe_scaffold_repo, merged_settings
 
@@ -11122,7 +10699,7 @@ def run_tui(
     # Safe default artifact location: the harness-owned home keyed by repo,
     # outside the user's repository. A forced in-repo root is gitignored and
     # reported through the session head, exactly as in the rich REPL.
-    artifact = _iv._resolve_session_artifact_root(repo, file_config)
+    artifact = _iv._resolve_session_artifact_root(repo, file_config, log_root=log_root)
     root_scoped = log_root is not None or str(artifact.get("source")) in (
         "flag",
         "config",
@@ -11130,8 +10707,8 @@ def run_tui(
     log_root = Path(log_root) if log_root else Path(artifact["log_root"])
     for warning in artifact["warnings"]:
         ui.err_console().print(f"[neo.warn]{escape(str(warning))}[/]")
-    created, gp = ensure_first_run()
-    file_config = dict(file_config or merged_settings())
+    created, _ = ensure_first_run()
+    file_config = dict(file_config or merged_settings(repo))
     state: Dict[str, Any] = {
         "model": None,
         "provider": None,
@@ -11157,13 +10734,11 @@ def run_tui(
 
     # First-`neo`-in-a-repo: scaffold <repo>/.neo/ when inside a git
     # repo (never overwrites, never outside a repo, never raises).
-    scaffold = maybe_scaffold_repo()
+    scaffold = maybe_scaffold_repo(repo)
     scaffold_note = ""
     if scaffold and scaffold.get("created"):
         scaffold_note = (
-            "[neo.ok]repo setup:[/] [neo.muted]created "
-            + ", ".join(f".neo/{c}" for c in scaffold["created"])
-            + " — `neo config list` shows the chain[/]"
+            "[neo.muted]Created project settings in .neo/ · /settings shows the configuration.[/]"
         )
     app = NeoApp(
         repo=repo,
@@ -11171,15 +10746,13 @@ def run_tui(
         state=state,
         file_config=file_config,
         version=version,
-        # Real terminal session (can_run_tui gated): offer the modal
-        # wizard when no model is set; direct construction stays quiet.
+        # A native terminal can prompt to recover an unreadable conversation.
         onboard_prompt=True,
         root_scoped=root_scoped,
     )
     if created:
         app._first_run_note = (
-            f"[neo.ok]first run:[/] [neo.muted]created global settings at "
-            f"{gp} — `neo config list` to see what's set[/]"
+            "[neo.muted]Created global settings · /settings path shows the location.[/]"
         )
     if scaffold_note:
         app._first_run_note = (
@@ -11191,4 +10764,4 @@ def run_tui(
         app.run()
     except KeyboardInterrupt:
         return 130
-    return getattr(app, "_exit_code", 0) or 0
+    return app.return_code or 0

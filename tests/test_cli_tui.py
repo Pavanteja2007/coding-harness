@@ -244,7 +244,7 @@ class TestShell:
                 "repo": str(tmp_path / "repo"),
                 "file_config": {},
             },
-            file_config={},
+            file_config={"api_base": "http://localhost:11434"},
             version="9.9.9",
         )
         async with app.run_test() as pilot:
@@ -277,7 +277,7 @@ class TestShell:
             assert "hi there" in plain
 
     async def test_hint_bar_lists_shortcuts(self, tmp_path, clean_hooks):
-        """The OpenCode-style hint bar names the key shortcuts."""
+        """The landing view names the keyboard shortcuts available immediately."""
         import cli.tui as t
 
         app = t.NeoApp(
@@ -288,15 +288,17 @@ class TestShell:
         )
         async with app.run_test() as pilot:
             await pilot.pause()
-            hints = str(app.query_one("#neo-hints").visual)
-            for fragment in ("/help", "ctrl+c", "ctrl+q"):
+            hints = str(app.query_one("#neo-hints").visual).lower()
+            for fragment in ("ctrl+p", "ctrl+r", "ctrl+q"):
                 assert fragment in hints, hints
 
-    async def test_first_launch_shows_splash_in_transcript(self, tmp_path, clean_hooks):
-        """Empty log root -> the wordmark splash (tagline + repo row)
-        lands in the transcript (OpenCode's empty-state pattern)."""
+    async def test_first_launch_shows_setup_in_workspace(
+        self, tmp_path, clean_hooks, monkeypatch
+    ):
+        """The first narrow screen shows the repository and a setup action."""
         import cli.tui as t
 
+        monkeypatch.setattr(t.NeoApp, "_refresh_provider_model", lambda self: None)
         app = t.NeoApp(
             repo=tmp_path / "myrepo",
             log_root=tmp_path / "empty-logs",
@@ -304,23 +306,47 @@ class TestShell:
             file_config={},
             version="1.0",
         )
-        async with app.run_test() as pilot:
+        async with app.run_test(size=(62, 20)) as pilot:
             await pilot.pause()
-            plain = _transcript_plain(app)
-            assert "verified, not vibed" in plain
-            assert "myrepo" in plain
+            plain = str(app.query_one("#neo-welcome").visual)
+            assert "Working in myrepo" in plain
+            assert "/login" in plain and "Set up a model" in plain
+            assert "context:" not in plain
+            assert "router (adaptive)" not in str(app.query_one("#neo-brand").visual)
+
+    async def test_configured_local_model_changes_the_opening_action(
+        self, tmp_path, clean_hooks, monkeypatch
+    ):
+        import cli.tui as t
+        from cli import neoconfig
+
+        repo = tmp_path / "local-repo"
+        repo.mkdir()
+
+        def settings(_overrides, _file_config, *, start):
+            assert start == repo
+            return {"model": "local-model", "api_base": "http://localhost:11434"}
+
+        monkeypatch.setattr(neoconfig, "apply_config_defaults", settings)
+        app = t.NeoApp(repo=repo, log_root=tmp_path / "logs")
+        async with app.run_test(size=(100, 25)) as pilot:
+            await pilot.pause()
+            assert "local-model" in str(app.query_one("#neo-brand").visual)
+            plain = str(app.query_one("#neo-welcome").visual)
+            assert "/ask" in plain and "Explore code" in plain
+            assert "Set up a model" not in plain
 
     async def test_later_launch_uses_compact_actionable_startup(
-        self, tmp_path, clean_hooks
+        self, tmp_path, clean_hooks, monkeypatch
     ):
-        """Only the true first launch gets the full hero; later sessions
-        open with a compact actionable empty state."""
+        """Later launches retain setup guidance and omit the first-use examples."""
         import cli.tui as t
         import cli.ui as ui
 
         logs = tmp_path / "logs"
         import cli.interactive as iv
 
+        monkeypatch.setattr(t.NeoApp, "_refresh_provider_model", lambda self: None)
         iv.record_session(logs, "fix-old", "old issue", "/r", "success")
         app = t.NeoApp(
             repo=tmp_path / "myrepo",
@@ -331,19 +357,17 @@ class TestShell:
         async with app.run_test() as pilot:
             await pilot.pause()
             plain = _transcript_plain(app)
-            assert "NEO ready" in plain
-            assert "Ask, change, run, or debug this repo." in plain
-            assert "/help" in plain and "/sessions" in plain
+            assert "Working in myrepo" not in plain
+            assert "/login" in plain and "Set up a model" in plain
+            assert "Find commands and sessions" not in plain
             assert sum(1 for row in ui.wordmark_lines() if row.strip() in plain) == 0
             assert "\nrepo " not in plain
 
 
 class TestThinkingIndicator:
-    """The agent-is-thinking treatment: a distinct ORBIT glyph + a
-    rotating technical joke (Qwen-Code-style flavor), only during
-    model-thinking phases — the linear spinner everywhere else."""
+    """The run indicator shows the model phase and keeps the line readable."""
 
-    def test_thinking_line_shows_joke_and_orbit(self):
+    def test_thinking_line_shows_phase_and_orbit(self):
         import cli.tui as t
         import cli.ui as ui
 
@@ -353,10 +377,12 @@ class TestThinkingIndicator:
         line = run.line(frame=5)
         # the orbit glyph is in the line (frame 5 -> index 1 -> '◓')
         assert ui.THINK_FRAMES[5 % len(ui.THINK_FRAMES)] in line
-        # a joke from the shared table is present
-        assert any(j in line for j in ui.JOKES)
+        assert "model: thinking" in line
+        assert not any(j in line for j in ui.JOKES)
 
     def test_non_thinking_line_has_no_joke(self):
+        from textual.content import Content
+
         import cli.tui as t
         import cli.ui as ui
 
@@ -366,9 +392,9 @@ class TestThinkingIndicator:
         line = run.line(frame=5)
         assert not any(j in line for j in ui.JOKES)
         # the linear spinner frames are used instead of the orbit
-        assert (
-            ui.THINK_FRAMES[5 % len(ui.THINK_FRAMES)] not in line.split("verifier")[0]
-        )
+        frames = t._spinner_frames()
+        plain = Content.from_markup(t._m(line)).plain.lstrip()
+        assert plain.startswith(frames[5 % len(frames)])
 
     def test_thinking_clears_on_response(self):
         import cli.tui as t
@@ -391,11 +417,10 @@ class TestThinkingIndicator:
         # all ASCII (cp1252-safe on any console)
         assert all(j.isascii() for j in ui.JOKES)
 
-    async def test_run_line_shows_joke_during_model_request(
+    async def test_run_line_shows_model_request_phase(
         self, tmp_path, clean_hooks, restore_backend
     ):
-        """Live wiring: a model_request trace event flips the run-line
-        into the thinking treatment (joke visible in the widget)."""
+        """A real journal event changes the phase visible in the widget."""
         app, held = _make_app(tmp_path)
         async with app.run_test() as pilot:
             await pilot.pause()
@@ -411,11 +436,8 @@ class TestThinkingIndicator:
             for _ in range(40):
                 await _drain(pilot, 0.1)
                 rl = str(app.query_one("#neo-runline").visual)
-                import cli.ui as ui
-
-                if any(j in rl for j in ui.JOKES):
+                if "model: thinking" in rl:
                     break
-            assert any(j in rl for j in ui.JOKES), rl
             assert "model: thinking" in rl
             held["release"].set()
             await _drain_worker(app, pilot)
@@ -441,7 +463,7 @@ class TestSessionCommands:
             app.query_one("#neo-input", Input).value = "exit"
             await pilot.press("enter")
             await pilot.pause()
-            assert app.return_code == 0 or app._exit_code == 0 or not app.is_running
+            assert app.return_code == 0
 
     async def test_help_lists_every_slash_command(self, tmp_path, clean_hooks):
         """/help output must contain all built-in slash commands (the
@@ -991,7 +1013,7 @@ class TestLiveFeed:
     land and an inline diff after edits."""
 
     @staticmethod
-    def _feed_app(tmp_path):
+    def _feed_app(tmp_path, *, theme_depth=None):
         """App + fake backend writing a REALISTIC event stream (planner
         reply, plan, command+output, verify) with the run held open."""
         import cli.tui as t
@@ -1109,6 +1131,7 @@ class TestLiveFeed:
             },
             file_config={},
             version="9.9.9",
+            theme_depth=theme_depth,
         )
         app._test = held  # type: ignore[attr-defined]
 
@@ -1164,12 +1187,18 @@ class TestLiveFeed:
             held["release"].set()
             await _drain_worker(app, pilot)
 
-    async def test_inline_diff_after_edit(self, tmp_path, clean_hooks, restore_backend):
+    async def test_inline_diff_after_edit(
+        self, tmp_path, clean_hooks, restore_backend, monkeypatch
+    ):
         """Task C (feed round) + Task B (polish round): an edit-shaped
         action is followed immediately by the real diff of pristine vs
         work — small, capped, and now LANGUAGE-AWARE syntax highlighted
         (pygments tokens over the +/-/@@ diff roles)."""
-        app, held = self._feed_app(tmp_path)
+        import cli.ui as ui
+
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        monkeypatch.delenv("NEO_NO_COLOR", raising=False)
+        app, held = self._feed_app(tmp_path, theme_depth="truecolor")
         async with app.run_test() as pilot:
             await pilot.pause()
             app.query_one("#neo-input", Input).value = "fix the crash in main.py"
@@ -1181,7 +1210,7 @@ class TestLiveFeed:
                 ):
                     break
             plain = _transcript_plain(app)
-            assert "diff (pristine → work so far)" in plain
+            assert f"diff (pristine {ui.GLYPHS['arrow']} work so far)" in plain
             # the real change is visible inline
             assert "return sum(values) / len(values)" in plain
             assert "a/mathutil.py" in plain
@@ -1423,6 +1452,20 @@ class TestSessions:
 
 
 class TestDesignSystem:
+    @pytest.fixture(autouse=True)
+    def _truecolor(self, monkeypatch):
+        import cli.tui as t
+        import cli.ui as ui
+        from cli.theme import resolve_theme
+
+        previous = ui.active_tokens()
+        ui.set_active_tokens(resolve_theme(depth="truecolor", env={}))
+        monkeypatch.setattr(t, "_ROLE_MAP", t._build_role_map())
+        try:
+            yield
+        finally:
+            ui.set_active_tokens(previous)
+
     def test_role_map_matches_neo_theme(self):
         """The markup role map carries the EXACT palette tokens from
         ui.NEO_THEME (crimson re-theme 2026-09-22: active states are
@@ -1535,12 +1578,11 @@ class TestDesignSystem:
         assert "$neo-panel-hover" in css
         assert "background-tint" in css
 
-    async def test_hero_info_sits_beside_logo_not_below(self, tmp_path, clean_hooks):
-        """Task C: the repo/logs/model/version block is a SECOND COLUMN
-        beside the wordmark — the logo row and a key/value share one
-        visual transcript line (not a stack of printed lines)."""
+    async def test_opening_workspace_docks_the_same_prompt_on_submit(
+        self, tmp_path, clean_hooks
+    ):
+        """The centered launch prompt becomes the working composer after input."""
         import cli.tui as t
-        import cli.ui as ui
 
         app = t.NeoApp(
             repo=tmp_path / "myrepo",
@@ -1551,16 +1593,19 @@ class TestDesignSystem:
         )
         async with app.run_test(size=(100, 30)) as pilot:
             await pilot.pause()
-            lines = _transcript_plain(app).splitlines()
-            rows = ui.wordmark_lines()
-            logo_frag = rows[1].strip()
-            paired = [ln for ln in lines if logo_frag in ln and "repo" in ln]
-            assert paired, "hero info must sit BESIDE the logo (same line)"
-            # and the info block is not stacked below the wordmark: no
-            # standalone 'repo ...' line with the logo absent
-            assert not any(
-                ln.strip().startswith("repo") and logo_frag not in ln for ln in lines
-            )
+            composer = app.query_one("#neo-input")
+            dock = app.query_one("#neo-inputwrap")
+            welcome = app.query_one("#neo-welcome")
+            assert "Working in myrepo" in str(welcome.visual)
+            assert not app.query_one("#neo-body").lines
+            assert dock.region.x == (100 - dock.region.width) // 2
+            assert dock.region.y < 20
+            await pilot.press("h", "i", "enter")
+            await pilot.pause()
+            assert not welcome.display
+            assert dock.region.bottom == 29
+            assert app.focused is composer
+            assert "hi" in _transcript_plain(app)
 
 
 # ---------------------------------------------------------------------------
@@ -2218,7 +2263,7 @@ class TestDailyDriverSemantics:
             if app._tail_thread is not None:
                 app._tail_thread.join(timeout=1)
 
-    @pytest.mark.parametrize("width", [(80, 24), (100, 30), (120, 36)])
+    @pytest.mark.parametrize("width", [(80, 24), (100, 30), (120, 36), (121, 36)])
     async def test_composer_and_responsive_rail(self, tmp_path, clean_hooks, width):
         import cli.tui as t
 
@@ -2233,10 +2278,14 @@ class TestDailyDriverSemantics:
         async with app.run_test(size=width) as pilot:
             await pilot.pause()
             assert app.query_one("#neo-input", Input).is_attached
-            if width[0] < 100:
-                assert app.query_one("#neo-todo").styles.display == "none"
-            else:
-                assert app.query_one("#neo-todo").styles.display != "none"
+            assert not app.query_one("#neo-side").display
+            run = app.begin_live_run("responsive-run")
+            app._render_side(run)
+            await pilot.pause()
+            assert app.query_one("#neo-side").display is (width[0] >= 121)
+            app._run_stop.set()
+            if app._tail_thread is not None:
+                app._tail_thread.join(timeout=1)
 
     def test_live_mutating_commands_refuse_without_touching_state(self, tmp_path):
         import cli.tui as t
@@ -2274,7 +2323,7 @@ class TestSemanticScreenshots:
         )
         async with app.run_test(size=size) as pilot:
             await pilot.pause()
-            assert "the AI harness that fixes bugs" in _transcript_plain(app)
+            assert f"Working in {repo.name}" in str(app.query_one("#neo-welcome").visual)
             run = app.begin_live_run("agent-screenshot")
             for event in (
                 {
@@ -2305,6 +2354,64 @@ class TestSemanticScreenshots:
             app._run_stop.set()
             if app._tail_thread is not None:
                 app._tail_thread.join(timeout=1)
+
+    async def test_typed_edit_approval_shows_replacement_and_defaults_to_reject(
+        self, tmp_path, clean_hooks
+    ):
+        import cli.tui as t
+
+        app = t.NeoApp(repo=tmp_path, log_root=tmp_path / "logs", file_config={})
+        title, preview_lines = t._typed_approval_preview(
+            "edit",
+            {"path": "app.py", "old_string": "before()", "new_string": "after()"},
+            "workspace edit",
+        )
+        answers = []
+        async with app.run_test(size=(44, 23)) as pilot:
+            app.push_screen(
+                t._ConfirmScreen(title, preview_lines, "n", hint="Enter submits"),
+                answers.append,
+            )
+            await pilot.pause()
+            title = app.screen.query_one("#prompt-title").visual
+            assert "Apply edit to app.py?" in str(title)
+            lines = app.screen.query_one("#prompt-body").lines
+            preview = "\n".join(
+                "".join(segment.text for segment in line._segments) for line in lines
+            )
+            assert "-before()" in preview
+            assert "+after()" in preview
+            await pilot.press("enter")
+            await pilot.pause()
+            assert answers == ["n"]
+
+    async def test_long_edit_preview_keeps_approval_controls_visible(
+        self, tmp_path, clean_hooks
+    ):
+        import cli.tui as t
+
+        app = t.NeoApp(repo=tmp_path, log_root=tmp_path / "logs", file_config={})
+        title, preview = t._typed_approval_preview(
+            "edit",
+            {
+                "path": "projects/" * 10 + "app.py",
+                "old_string": "\n".join(["before()"] * 60),
+                "new_string": "\n".join(["after()"] * 60),
+            },
+            "",
+        )
+        hint = ("y Once · s Session · p Path · c Command · n Reject"
+                "\nEnter submits · Tab focuses preview · Esc rejects")
+        async with app.run_test(size=(44, 23)) as pilot:
+            app.push_screen(t._ConfirmScreen(title, preview, "n", hint=hint))
+            await pilot.pause(0.15)
+            for size in [(44, 23), (44, 16), (90, 30)]:
+                await pilot.resize_terminal(*size)
+                await pilot.pause(0.15)
+                box = app.screen.query_one("#prompt-box").region
+                controls = app.screen.query_one("#prompt-hint").region
+                assert controls.bottom <= box.bottom <= size[1]
+            await pilot.press("escape")
 
     async def test_real_svg_covers_completion_and_approval_surfaces(
         self, tmp_path, clean_hooks
@@ -2340,7 +2447,11 @@ class TestSemanticScreenshots:
             }
             app._render_card("agent-done", "ask")
             await pilot.pause()
-            assert "done" in _transcript_plain(app)
+            transcript = _transcript_plain(app)
+            assert "done" in transcript
+            assert "Answer ready." in transcript
+            assert "See what ran" in transcript
+            assert "UNVERIFIED" not in transcript
             assert "agent-done" in app._completion_rendered
             completion_svg = app.export_screenshot(simplify=True)
             assert "<svg" in completion_svg[:200]

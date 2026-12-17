@@ -23,6 +23,8 @@ Every test drives the REAL loop with a scripted model through the documented
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -238,7 +240,7 @@ def test_the_per_run_cap_binds_across_separate_failure_streaks(repo):
                 }
             )
         )
-        script.append('{"tool": "read", "path": "src/util.py"}')
+        script.append('{"tool": "read", "path": "src/router.py"}')
     script.append('{"tool": "done", "answer": "gave up"}')
     out, _ = _run(
         "tidy the source",
@@ -320,7 +322,7 @@ def test_a_transient_provider_fault_does_consume_the_budget(repo):
     # still records every decision.
     assert model.calls == 4
     assert len(_events(out, "model_recovery")) == 4
-    assert out["status"] == "error"
+    assert out["status"] == "failed"
     assert "reflection budget exhausted" in out["end_reason"]
 
 
@@ -377,7 +379,7 @@ def test_a_terminal_model_failure_is_not_reflected_on(repo):
     )
     assert model.calls == 1, "a terminal failure must not be re-asked"
     assert _reflections(out) == []
-    assert out["status"] == "error"
+    assert out["status"] == "failed"
     assert "model_auth" in out["end_reason"]
     assert _stats(out)["reflection"]["run_used"] == 0
 
@@ -530,7 +532,7 @@ def test_a_refusal_never_reads_as_an_invitation_to_try_again(repo):
             '"old_string": "    pass", "new_string": "    assert 1"}',
             '{"tool": "done", "answer": "could not edit the protected test"}',
         ],
-        config={"agent_max_turns": 6},
+        config={"agent_max_turns": 6, "protected_paths": ["tests/*"]},
     )
     refusals = [r for r in _reflections(out) if r["retry_class"] == "policy_refusal"]
     assert len(refusals) == 2, _reflections(out)
@@ -567,7 +569,7 @@ def test_a_refused_call_is_still_refused_after_the_reflection(repo):
         "overwrite the test",
         repo,
         [payload, payload, '{"tool": "done", "answer": "stopped"}'],
-        config={"agent_max_turns": 6},
+        config={"agent_max_turns": 6, "protected_paths": ["tests/*"]},
     )
     refusals = [r for r in _reflections(out) if r["retry_class"] == "policy_refusal"]
     assert len(refusals) == 2, _reflections(out)
@@ -766,31 +768,13 @@ def test_the_reflection_budget_never_appears_in_a_completion_decision():
     DONE branch itself rather than a character window, so an unrelated receipt
     written before the tail cannot be mistaken for the gate.
     """
-    from pathlib import Path as _Path
+    from harness.agent_loop_step import step
 
-    source = (_Path(ROOT) / "harness" / "agent_loop.py").read_text(encoding="utf-8")
-    body = _function_body(source, "def _run_agent_legacy(")
-    done_branch = body.split('if tool == "done":', 1)[-1].split(
-        "if _needs_approval(", 1
-    )[0]
-
-    # The DONE branch still routes through the verifier when tests are declared.
-    assert 'if cfg.get("target_test") or cfg.get("test_command")' in done_branch
-    assert 'status = "success" if ok else "failed"' in done_branch
-    assert "completed_unverified" not in body, (
-        "the legacy loop must not mint the unverified word itself; that is the "
-        "adapter's job (harness.agent_loop._compat_status)"
+    done = next(
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(step)))
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "name == DONE_TOOL"
     )
-    # And the reflection budget is nowhere in it.
-    for leak in ("_reflections", "_reflect(", "_exhaust", "reflection"):
-        assert leak not in done_branch, (
-            f"the reflection budget reached the completion decision via {leak!r}"
-        )
-
-
-def _function_body(source: str, header: str) -> str:
-    """The text of ONE top-level function, so a later docstring cannot be
-    mistaken for its code."""
-    start = source.index(header)
-    nxt = source.find("\ndef ", start + len(header))
-    return source[start:] if nxt < 0 else source[start:nxt]
+    names = {node.id for node in ast.walk(done) if isinstance(node, ast.Name)}
+    assert {"_run_verifier", "completion_from_verification"} <= names
+    assert not names.intersection({"reflect", "reflections"})

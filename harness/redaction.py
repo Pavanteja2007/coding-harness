@@ -300,12 +300,14 @@ def redact_text_for_journal(
     *,
     where: str = "",
     cap: int = JOURNAL_TEXT_CAP,
+    secrets: Iterable[Any] = (),
 ) -> str:
     """Redact one string for a journal row or an error string.
 
     Same fail-closed contract as :func:`redact_for_journal`, narrowed to text.
     Use this where the caller holds a bare string (an exception message, a
-    rendered lint finding, an error detail) rather than a payload.
+    rendered lint finding, an error detail) rather than a payload. Pass
+    known credential values through `secrets` when the caller has them.
     """
     _note(values_seen=1)
     location = f" at {where}" if where else ""
@@ -314,16 +316,19 @@ def redact_text_for_journal(
         _note(values_withheld=1, redactor_failures=1)
         return _withheld(f"no redactor available{location}: {name}")
     original = text if isinstance(text, str) else str(text or "")
-    bounded = _cap(original, cap)
     try:
-        cleaned = redactor(bounded)
+        known = tuple(secret for secret in secrets if secret)
+        cleaned = (
+            redactor(original, secrets=known) if known else redactor(_cap(original, cap))
+        )
     except Exception as exc:
         _note(values_withheld=1, redactor_failures=1)
         return _withheld(f"{name} raised {type(exc).__name__}{location}")
     if cleaned is None:
         _note(values_withheld=1, redactor_failures=1)
         return _withheld(f"{name} returned None{location}")
-    return cleaned if isinstance(cleaned, str) else str(cleaned)
+    result = cleaned if isinstance(cleaned, str) else str(cleaned)
+    return _cap(result, cap) if known else result
 
 
 def redact_iterable_for_journal(

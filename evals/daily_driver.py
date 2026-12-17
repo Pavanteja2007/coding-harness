@@ -724,14 +724,22 @@ def _make_repo(root: Path, files: Mapping[str, str]) -> Path:
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
+    command = ["git"]
+    if os.name == "nt":
+        command.extend(("-c", "core.longpaths=true"))
+    result = subprocess.run(
+        [*command, *args],
         cwd=repo,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         timeout=30,
     )
+    if result.returncode:
+        raise EvaluationError(
+            f"git {args[0]} exited {result.returncode}: {result.stderr.strip()}"
+        )
+    return result
 
 
 def _init_repo(repo: Path) -> None:
@@ -1975,6 +1983,7 @@ def _probe_18(root: Path, arm: str) -> ProbeOutcome:
         json.dumps(
             {
                 "name": "quality-kit",
+                "version": "1.0.0",
                 "description": "daily quality",
                 "skills": ["skills/review"],
             },
@@ -2126,6 +2135,7 @@ def _tui_process_memory_rss_mb() -> Tuple[Optional[float], str]:
     if sys.platform == "win32":
         try:
             import ctypes
+            from ctypes import wintypes
 
             class _Counters(ctypes.Structure):
                 _fields_ = [
@@ -2143,10 +2153,17 @@ def _tui_process_memory_rss_mb() -> Tuple[Optional[float], str]:
 
             counters = _Counters()
             counters.cb = ctypes.sizeof(counters)
-            process = ctypes.windll.kernel32.GetCurrentProcess()
-            ok = ctypes.windll.psapi.GetProcessMemoryInfo(
-                process, ctypes.byref(counters), ctypes.sizeof(counters)
-            )
+            current_process = ctypes.windll.kernel32.GetCurrentProcess
+            current_process.argtypes = []
+            current_process.restype = wintypes.HANDLE
+            memory_info = ctypes.windll.psapi.GetProcessMemoryInfo
+            memory_info.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(_Counters),
+                wintypes.DWORD,
+            ]
+            memory_info.restype = wintypes.BOOL
+            ok = memory_info(current_process(), ctypes.byref(counters), counters.cb)
             if ok:
                 return round(float(counters.WorkingSetSize) / (1024 * 1024), 3), "win32"
         except Exception:
@@ -7327,6 +7344,7 @@ def _isolated_child_env(
 
 
 def _new_run_dir(out_root: Path) -> Path:
+    out_root = out_root.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     for _ in range(20):
@@ -8395,6 +8413,15 @@ def _docker_canary_worker(root: Path) -> Dict[str, Any]:
     }
 
 
+def _provider_base_url(config: Mapping[str, Any]) -> str:
+    return str(
+        config.get("base_url")
+        or os.environ.get("NEO_EVAL_PROVIDER_BASE_URL", "")
+        or os.environ.get("NEO_BASE_URL", "")
+        or os.environ.get("NEO_API_BASE", "")
+    ).strip()
+
+
 def _provider_preflight(config: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Resolve provider selection without reading or serializing credential values."""
     values = dict(config or {})
@@ -8409,12 +8436,7 @@ def _provider_preflight(config: Optional[Mapping[str, Any]] = None) -> Dict[str,
         or os.environ.get("NEO_PROVIDER", "")
         or "openai"
     ).strip()
-    base_url = str(
-        values.get("base_url")
-        or os.environ.get("NEO_EVAL_PROVIDER_BASE_URL", "")
-        or os.environ.get("NEO_BASE_URL", "")
-        or os.environ.get("NEO_API_BASE", "")
-    ).strip()
+    base_url = _provider_base_url(values)
     requested_key_env = str(values.get("key_env") or "NEO_API_KEY").strip()
     candidates = [
         requested_key_env,
@@ -8447,8 +8469,18 @@ def _run_live_provider(
 ) -> Dict[str, Any]:
     root = Path(case_root)
     root.mkdir(parents=True, exist_ok=True)
-    preflight = _provider_preflight(config)
     values = dict(config or {})
+    base_url = _provider_base_url(values)
+    values["base_url"] = base_url
+    preflight = _provider_preflight(values)
+    if preflight["status"] == "blocked":
+        return {
+            "status": "blocked",
+            "selected": True,
+            "required_for_readiness": True,
+            "reason": ", ".join(preflight["blocked_reasons"]),
+            "preflight": preflight,
+        }
     key_env = str(
         preflight.get("credential_env") or values.get("key_env") or "NEO_API_KEY"
     )
@@ -8459,7 +8491,7 @@ def _run_live_provider(
         {
             "NEO_EVAL_PROVIDER_MODEL": str(preflight.get("model") or ""),
             "NEO_EVAL_PROVIDER_PROVIDER": str(preflight.get("provider") or "openai"),
-            "NEO_EVAL_PROVIDER_BASE_URL": str(values.get("base_url") or ""),
+            "NEO_EVAL_PROVIDER_BASE_URL": base_url,
             "NEO_EVAL_PROVIDER_KEY_ENV": key_env,
         }
     )

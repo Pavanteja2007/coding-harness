@@ -1017,16 +1017,6 @@ def test_the_kernel_keeps_the_cached_prefix_across_a_real_compaction(tmp_path):
     The witness compares the provider's own prefix digest of the request it was
     handed, turn by turn, and fails if ANY turn after a compaction changed it.
     A compaction that summarised the head away cannot pass this.
-
-    **P3a: this arm runs with clearing DISABLED, and that is now load-bearing
-    rather than incidental.** The growth fixture reads one big file over and
-    over, and `read` is re-fetchable — so with clearing on (the default) the run
-    reclaims those results losslessly, stays under its threshold, and never
-    compacts at all. That is the mechanism doing exactly what it is for, and it
-    means this test's premise ("the run must actually compact") only holds in the
-    clearing-OFF arm. `::test_clearing_runs_before_compaction_and_often_makes_it_
-    unnecessary` is the other half, and between them they pin the ORDERING rather
-    than one arm of it.
     """
     repo = _repo(tmp_path)
     log_root = tmp_path / "logs"
@@ -1042,9 +1032,9 @@ def test_the_kernel_keeps_the_cached_prefix_across_a_real_compaction(tmp_path):
         digests.append(prefix_identity(list(messages), tools=TOOLS).sha256)
 
     model = ScriptedModel(_growth_replies(9), on_call=witness)
-    result = _kernel(
-        repo, log_root, model, **_wide_budget(context_clearing_enabled=False)
-    ).run(_spec(repo, run_id="prefix-run"))
+    result = _kernel(repo, log_root, model, **_wide_budget()).run(
+        _spec(repo, run_id="prefix-run")
+    )
     assert result.status == "completed_unverified"
 
     compactions = _events(log_root, "prefix-run", "context_compacted")
@@ -1114,17 +1104,14 @@ def test_the_verifier_gate_is_untouched_by_context_compaction():
     """
     kernel_dir = Path(harness_agent_kernel.__file__).parent
 
+    import inspect
+
+    from shared.verification import verification_is_clean
+
     completion = (kernel_dir / "completion.py").read_text(encoding="utf-8")
-    # The mint is still all three checks, and still nothing else.
-    assert "target_test_passed" in completion
-    assert "regression_passed" in completion
-    mint_lines = [
-        line.strip()
-        for line in completion.splitlines()
-        if "and regression_passed" in line or "and not verification" in line
-    ]
-    assert mint_lines, "the mint condition must still be readable in the source"
-    joined = " ".join(mint_lines)
+    assert "completion_from_verification(" in completion
+    mint = inspect.getsource(verification_is_clean)
+    assert all(key in mint for key in ("target_passed", "regression_passed", "flaky"))
     for forbidden in (
         "compactions",
         "condensation",
@@ -1132,7 +1119,7 @@ def test_the_verifier_gate_is_untouched_by_context_compaction():
         "cache_prefix",
         "compaction",
     ):
-        assert forbidden not in joined, (
+        assert forbidden not in mint, (
             f"the completion mint must not depend on {forbidden}"
         )
 

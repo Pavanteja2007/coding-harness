@@ -1,6 +1,15 @@
 # Project Spec: AI Coding Agent Harness with Adaptive Runtime & Persistent Memory
 
 ## One-line summary
+
+**Product direction clarified by the owner, 2026-11-17:** Neo is a general-purpose
+coding harness intended to become a daily driver and an alternative to Claude
+Code/OpenCode. Feature implementation, investigation, refactoring, debugging,
+testing and review are first-class work. Bug fixing remains an initial workflow
+and evaluation surface. The original rationale/inventory below is historical;
+`phases/README.md` is the later product roadmap, and
+`docs/current-status-and-plan.md` records the current integration assessment.
+
 An AI system that automatically fixes real software bugs — reads an issue, understands the codebase, writes a fix, tests it, and repairs itself if it fails — running on a custom concurrent runtime with a persistent cross-session memory layer, one measured novel mechanism, and a handful of product-grade touches that make it feel like a real tool, not a benchmark script.
 
 ## Background / how this project was chosen (for context in the new chat)

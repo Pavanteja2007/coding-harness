@@ -1,5 +1,14 @@
 # AGENTS.md — evals/: the internal prompt-regression eval harness
 
+## Windows daily-driver continuation (2026-11-19)
+
+- Daily-driver fixture Git commands use a per-invocation long-path setting on
+  Windows. The native TUI RSS sampler declares Win32 handle and pointer types
+  explicitly. A host smoke measured current working-set bytes through the
+  Win32 fallback. The older quick matrix is retained with its failed arms.
+- `docs/daily-driver-readiness.md` lists the scripted runtime, Docker fixture,
+  terminal and P4 receipts and the outstanding validation gates.
+
 (Observability & Eval round, Task B. Read the root AGENTS.md and
 INTERFACES.md first — this module is cross-cutting by design but owns
 NO boundary; it CONSUMES harness.core.run_task, the Docker sandbox/
@@ -1537,3 +1546,26 @@ would report the pin closed the moment it was written. Owner remains T3.
   `MODEL_QUALITY_MEASURED` says so on every report.
 - **Token metrics are a `chars/4` heuristic**, not a tokenizer. Real per-session
   token counts need a live provider.
+
+## Daily-driver continuation (2026-11-20)
+
+The plugin-lifecycle probe now includes the required manifest version. The
+scripted baseline and adversarial arms cover install, update and removal
+using the production manifest contract. The full deterministic matrix and the
+live-provider and real-work acceptance requirements are tracked in
+`docs/daily-driver-readiness.md`.
+
+The human session journey keeps a line break between stored transcript rows and
+preserves the original spacing within each row. Step deltas still normalize
+whitespace and box rules. This keeps scrolled-out words separate when the rail
+changes the transcript width. The compositor remains the source for visibility
+checks.
+
+The live-provider canary uses the same resolved endpoint in preflight and in
+its worker. A blocked preflight reports the reason without spawning the worker.
+The regression checks exercise the launch boundary with a mocked subprocess.
+
+The terminal journey's two previously registered surface gaps now have a clean
+post-fix run. Resume must grow the transcript and print `Resuming <task-id>`.
+Known plan and skipped-verification events must stay out of the unreadable-event
+receipt. Unknown event detection remains enabled.

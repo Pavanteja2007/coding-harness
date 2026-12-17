@@ -1467,6 +1467,77 @@ def _store():
     return DecisionStore(str(decisions_db_path()))
 
 
+def cmd_feature(args: argparse.Namespace) -> int:
+    """Run an operator-selected feature or inspect a sealed feature ledger."""
+    import math
+
+    from shared.security import safe_json
+
+    if not args.ledger_fingerprint.strip():
+        print(
+            safe_json({"status": "blocked", "error": "A ledger fingerprint is required."})
+        )
+        return 2
+    if args.feature_action == "status":
+        from memory.feature_ledger_store import LedgerStore
+
+        store = LedgerStore(Path(args.ledger).expanduser().resolve())
+        guard = store.guard(expected_fingerprint=args.ledger_fingerprint)
+        document = store.document() if guard.ok else None
+        packet = {
+            "status": "ok" if document else "blocked",
+            "integrity": guard.to_dict(),
+            "features": [
+                {"id": item["id"], "status": item["status"]}
+                for item in (document or {}).get("features", ())
+            ],
+        }
+    else:
+        from cli.auth import apply_active_credential
+        from cli.neoconfig import apply_config_defaults, normalize_runtime_keys
+        from harness.agent_kernel.feature_session import run_feature_session
+
+        repo = Path(args.repo).expanduser().resolve()
+        error = ""
+        if not repo.is_dir():
+            error = "Repository is not a directory."
+        elif args.budget is not None and (
+            not math.isfinite(args.budget) or args.budget <= 0
+        ):
+            error = "The budget must be a finite positive amount."
+        if error:
+            print(safe_json({"status": "blocked", "error": error}))
+            return 2
+        overrides = {
+            key: value
+            for key, value in {
+                "model": args.model,
+                "provider": args.provider,
+                "budget_cap_usd": args.budget,
+                "read_before_edit": True,
+            }.items()
+            if value is not None
+        }
+        config = apply_active_credential(
+            normalize_runtime_keys(apply_config_defaults(overrides, start=repo))
+        )
+        packet = run_feature_session(
+            str(repo),
+            ledger_root=args.ledger,
+            ledger_fingerprint=args.ledger_fingerprint,
+            held_out_root=args.held_out,
+            held_out_fingerprint=args.held_out_fingerprint,
+            feature_id=args.feature_id,
+            session_id=args.session_id,
+            log_root=_artifact_log_root(args.log_root, str(repo)),
+            config=config,
+        )
+    print(safe_json(packet))
+    if packet["status"] in {"ok", "completed_verified"}:
+        return 0
+    return 130 if packet["status"] == "cancelled" else 1
+
+
 def cmd_memory_record(args: argparse.Namespace) -> int:
     """Record a decision into the persistent store."""
     con = ui.console()
@@ -1487,6 +1558,42 @@ def cmd_memory_decisions(args: argparse.Namespace) -> int:
 
     ui.console().print(format_decisions(results, args.query or ""))
     return 0
+
+
+def cmd_memory_audit(args: argparse.Namespace) -> int:
+    """Show a bounded provenance audit for the requested repository."""
+    from memory.governance import list_memories, provenance_receipt
+    from shared.security import safe_json
+
+    if not args.repo.strip() or args.limit <= 0:
+        print(safe_json({"error": "A repository and a positive row limit are required."}))
+        return 2
+    with _store() as store:
+        listing = list_memories(
+            store, args.repo, include_revoked=True, limit=args.limit
+        )
+    for row in listing["rows"]:
+        provenance = provenance_receipt(row)
+        row["provenance_complete"] = provenance.complete
+        row["provenance_missing"] = list(provenance.missing)
+        row["trust_tier"] = provenance.trust_tier
+    print(safe_json(listing))
+    return 1 if listing["error"] else 0
+
+
+def cmd_memory_revoke(args: argparse.Namespace) -> int:
+    """Withdraw one decision in the requested repository as an operator."""
+    from shared.security import safe_json
+
+    if not args.repo.strip() or not args.reason.strip():
+        print(safe_json({"error": "A repository and a revocation reason are required."}))
+        return 2
+    with _store() as store:
+        receipt = store.revoke(
+            args.id, actor="operator", reason=args.reason, repo_path=args.repo
+        )
+    print(safe_json(receipt))
+    return 0 if receipt["ok"] else 1
 
 
 def cmd_memory_structure(args: argparse.Namespace) -> int:
@@ -2488,7 +2595,9 @@ def cmd_hooks(args: argparse.Namespace) -> int:
             continue
         # `hooks run` takes its event positionally; every other verb takes it as
         # `--event`, so the positional form is only added for `run`.
-        if (flag == "--event" and command != "run") or flag != "--event":
+        if flag == "--event" and command != "run":
+            argv.extend([flag, text])
+        elif flag != "--event":
             argv.extend([flag, text])
         else:
             argv.append(text)
@@ -4049,6 +4158,30 @@ def _build_parser_inner() -> argparse.ArgumentParser:
     p_watch.set_defaults(func=cmd_watch)
 
     # memory
+    p_feature = sub.add_parser("feature", help="run or inspect a sealed feature")
+    feature_sub = p_feature.add_subparsers(dest="feature_action", required=True)
+    feature_run = feature_sub.add_parser(
+        "run", help="edit one feature and verify it against held-out tests"
+    )
+    feature_status = feature_sub.add_parser(
+        "status", help="show the feature statuses after auditing the ledger"
+    )
+    for action in (feature_run, feature_status):
+        action.add_argument("--ledger", required=True, help="external ledger directory")
+        action.add_argument("--ledger-fingerprint", required=True)
+        action.set_defaults(func=cmd_feature)
+    feature_run.add_argument("--repo", default=".")
+    feature_run.add_argument("--feature-id", required=True)
+    feature_run.add_argument("--session-id", required=True)
+    feature_run.add_argument(
+        "--held-out", required=True, help="external test suite directory"
+    )
+    feature_run.add_argument("--held-out-fingerprint", required=True)
+    feature_run.add_argument("--log-root")
+    feature_run.add_argument("--provider")
+    feature_run.add_argument("--model")
+    feature_run.add_argument("--budget", type=float, help="per-session cost cap in USD")
+
     p_mem = sub.add_parser("memory", help="decision/structure memory utilities")
     mem_sub = p_mem.add_subparsers(dest="memory_command", required=True)
 
@@ -4061,6 +4194,17 @@ def _build_parser_inner() -> argparse.ArgumentParser:
     p_dec.add_argument("query", nargs="?", default="")
     p_dec.add_argument("--limit", type=int, default=20)
     p_dec.set_defaults(func=cmd_memory_decisions)
+
+    p_audit = mem_sub.add_parser("audit", help="audit memory provenance and revocations")
+    p_audit.add_argument("--repo", required=True)
+    p_audit.add_argument("--limit", type=int, default=500)
+    p_audit.set_defaults(func=cmd_memory_audit)
+
+    p_revoke = mem_sub.add_parser("revoke", help="withdraw a decision in one repository")
+    p_revoke.add_argument("id", type=int)
+    p_revoke.add_argument("--repo", required=True)
+    p_revoke.add_argument("--reason", required=True)
+    p_revoke.set_defaults(func=cmd_memory_revoke)
 
     p_str = mem_sub.add_parser("query-structure", help="query a repo's code graph")
     p_str.add_argument("--repo", required=True)
@@ -5082,6 +5226,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "scan",
             "run-benchmark",
             "status",
+            "feature",
             "memory",
             "dashboard",
             "mcp",

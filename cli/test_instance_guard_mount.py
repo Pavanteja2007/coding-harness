@@ -95,6 +95,30 @@ def guarded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
 
 
 class TestASecondInstanceIsRefused:
+    def test_tui_reports_the_refusal_in_the_parent_terminal(
+        self,
+        guarded: dict,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Keep the refusal visible after the app exits and return its error code."""
+        from cli import tui
+        from cli.exit_codes import EXIT_CODES
+
+        class HeadlessApp(tui.NeoApp):
+            def run(self) -> None:
+                super().run(headless=True)
+
+        monkeypatch.setattr(tui, "NeoApp", HeadlessApp)
+        code = tui.run_tui(
+            repo=guarded["repo"], log_root=guarded["log_root"], file_config={}
+        )
+
+        assert code == EXIT_CODES["environment_error"]
+        message = capsys.readouterr().err
+        assert "another neo instance holds this repository" in message
+        assert "Close the other Neo session" in message
+
     def test_a_live_peer_is_refused_by_a_real_second_process(
         self, guarded: dict
     ) -> None:

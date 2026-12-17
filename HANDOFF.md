@@ -1,5 +1,14 @@
 # HANDOFF.md — Neo: final ceiling gate (updated 2026-09-27; release candidate 0.2.1)
 
+> **Current review, 2026-11-17:** read
+> [the branch audit and daily-driver plan](docs/current-status-and-plan.md)
+> first. The handoff below is historical. The fuller P3/P4 work is on local
+> `_staging` (4127c60), while active `main` lacked much of it. This review
+> recovered a tested foundation subset, tightened verification and removed the
+> unsafe legacy loop. The repaired daily path passed 10/10 scripted upstream
+> tasks with real Docker verification; initial failures are retained separately.
+> Three completion-mint sites remain. Neither branch is certified for cutover.
+
 > **THE VERDICT IS `blocked`, NOT `cutover`.** The final gate ran against the
 > current tree. On **5 real OSS repositories and 10 real defects**, the shipped
 > kernel path scored **0/10** while the legacy compatibility loop it replaced

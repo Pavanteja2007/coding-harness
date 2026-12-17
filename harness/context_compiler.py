@@ -18,31 +18,22 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from harness import retrieval
-from harness.context_files import CONTEXT_FILE_NAMES, NEO_SUBDIRECTORY
 from harness.redaction import redact_text_for_journal
 
-# P3a: BOTH tuples below are REFERENCES to the one authority in
-# ``harness/context_files.py``, not literals. They used to be two independent
-# literals in this file and a third pair in ``harness/agent_kernel/context.py``
-# and a fourth in ``memory/project_context.py`` - and they already disagreed:
-# this file knew ``GEMINI.md``/``QWEN.md`` but not ``CONTEXT.md`` or
-# ``.cursorrules``, which two of the corpus systems read. Three equal sets pass
-# an equality check on the day they are written and diverge the first time one
-# of them gains an entry; ``phases/DOCTRINE.md`` §8 records that class of bug
-# costing 345x on a single walk. The tuple NAMES are kept because call sites and
-# pins read them; the CONTENT has exactly one home.
-#
-# ``memory/project_context.py`` still carries its own pair and this round may not
-# edit ``memory/`` (T4's). The divergence is recorded in ``harness/AGENTS.md``
-# with the exact patch rather than pretended away.
+if TYPE_CHECKING:
+    from harness.skills import ProgressiveSkillCatalog
 
-#: Root-level instruction filenames, in precedence order (first match wins).
-_INSTRUCTION_FILES = CONTEXT_FILE_NAMES
-#: The same names, read from the ``.neo/`` subdirectory of each walked scope.
-_NEO_DIRECT_FILES = CONTEXT_FILE_NAMES
+_INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "QWEN.md")
+_NEO_DIRECT_FILES = (
+    "AGENTS.md",
+    "INSTRUCTIONS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "QWEN.md",
+)
 _MAX_INSTRUCTION_BYTES = 64_000
 _DEFAULT_TOTAL_TOKENS = 12_000
 _DEFAULT_ROLE_WEIGHTS = {
@@ -479,7 +470,7 @@ def discover_project_instructions(
         base = depth * 100
         for offset, filename in enumerate(_INSTRUCTION_FILES):
             candidates.append((directory / filename, base + offset, scope))
-        neo = directory / NEO_SUBDIRECTORY
+        neo = directory / ".neo"
         for offset, filename in enumerate(_NEO_DIRECT_FILES, start=10):
             candidates.append((neo / filename, base + offset, scope))
         instructions = neo / "instructions"
@@ -906,6 +897,9 @@ def _normalize_memory(value: Any) -> Tuple[str, List[Dict[str, Any]]]:
         refs.append(
             {
                 "source": "decision_memory",
+                "memory_id": item.get("id")
+                if isinstance(item, Mapping)
+                else getattr(item, "id", None),
                 "path": source,
                 "content": text,
                 "digest": digest,
@@ -1303,6 +1297,7 @@ class ContextCompiler:
         self.lsp_manager = lsp_manager
         self.decision_store = decision_store
         self.skills = skills
+        self.progressive_skills: Optional[ProgressiveSkillCatalog] = None
         self._skill_scan_cache: Dict[str, Any] = {}
         self.index_root = self.config.get("index_root") or self.config.get(
             "_code_graph_root"
@@ -1854,7 +1849,30 @@ class ContextCompiler:
             preliminary_source_hash = "unavailable"
         skill_discovery_warnings: List[str] = []
         skills_cacheable = True
+        self.progressive_skills = None
         if (
+            skills is None
+            and repo_root is not None
+            and self.config.get("skills_enabled", True)
+            and self.config.get("skills_progressive") is True
+        ):
+            from harness.skills import ProgressiveSkillCatalog, scan_skills_for_task
+
+            configured_roots = self.config.get("skills_roots") or []
+            if isinstance(configured_roots, (str, Path)):
+                configured_roots = [configured_roots]
+            self.progressive_skills = ProgressiveSkillCatalog(repo_path=str(repo_root))
+            skills = scan_skills_for_task(
+                repo_path=str(repo_root),
+                issue_text=issue,
+                retrieval_terms=list(terms),
+                extra_roots=[str(root) for root in configured_roots],
+                max_skills=int(self.config.get("skills_max", 3)),
+                max_chars=int(self.config.get("skills_max_chars", 2500)),
+                progressive_catalog=self.progressive_skills,
+            )
+            skills_cacheable = False
+        elif (
             skills is None
             and repo_root is not None
             and self.config.get("skills_enabled", True)

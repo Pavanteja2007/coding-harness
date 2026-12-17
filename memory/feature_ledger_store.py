@@ -215,15 +215,13 @@ ALL_REFUSALS: Tuple[str, ...] = tuple(sorted(set(STORE_REFUSALS) | set(TOOL_REFU
 #: ``test_feature_ledger_store.py`` so an inert store is ASSERTED inert rather
 #: than left for a reader to infer from a green suite.
 REACHABILITY: Dict[str, Any] = {
-    "production_call_sites": 0,
-    "owner": "T5 (memory/ledger store) -> T1 or T4 must wire the call site",
+    "production_call_sites": 1,
+    "owner": "harness/agent_kernel/feature_session.py",
     "why": (
-        "the store is the second enforcement point for a rule T1's tool layer "
-        "already enforces; wiring it is a call site in another owner's file, and "
-        "a guard added here with no caller would be the dead guard "
-        "phases/DOCTRINE.md warns about"
+        "the feature-session coordinator checks the external seal and writes "
+        "a passing transition only after the independent verifier accepts"
     ),
-    "reachable_today_via": "tests/test_feature_ledger_store.py and python -m memory.feature_ledger_store",
+    "reachable_today_via": "harness.agent_kernel.feature_session.run_feature_session",
 }
 
 #: RECORDED GAPS this store found in code it does not own, each with an owner

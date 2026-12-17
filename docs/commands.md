@@ -30,6 +30,7 @@ This is the automation surface `neo --help` lists. A command that only duplicate
 | `neo run-benchmark` | A JSON subset or `smoke` through the scheduler | `--subset`, `--concurrency`, provider/config flags |
 | `neo scan` | Read-only coverage, smell, and dependency analysis | `--focus`, `--remote`, `--max-findings`, `--json`, `--fix` |
 | `neo profile` | Manage named provider profiles | `list`, `show`, `use`, `remove` |
+| `neo feature` | Run one independently verified feature or inspect ledger progress | `run`, `status` |
 | `neo memory` | Decision and structure memory utilities | `record`, `query-decisions`, `query-structure`, `ingest` |
 | `neo analyze-history` | Offline routing/history analysis | `--json`, `--apply`, `--out`, `--holdout-frac` |
 | `neo dashboard` | Read-only web view over existing logs | `--logs-dir`, `--host`, `--port`, `--no-browser` |
@@ -82,6 +83,39 @@ neo fix --repo . --finding scan-abc123#2
 
 `--json` is a machine-readable document on stdout. Human spinners and theme output are suppressed, and provider errors are kept off the JSON document. Use the process exit code plus the JSON `status` and verification fields; do not infer success from the presence of a diff.
 
+## Sealed feature sessions
+
+Prepare the feature ledger and held-out suite in directories outside the
+repository. Use `harness.long_horizon.write_feature_ledger` to write the feature
+definitions, `LedgerStore.ensure_sealed()` to seal them, and
+`execution.independent_evidence.build_held_out_suite` to prepare an oracle.
+Save the ledger and suite fingerprints before editing.
+
+```bash
+neo feature run --repo ./repo --feature-id export --session-id export-1 \
+  --ledger ./ledger --ledger-fingerprint "$LEDGER_SEAL" \
+  --held-out ./export-tests --held-out-fingerprint "$SUITE_SEAL" --budget 0.25
+neo feature status --ledger ./ledger --ledger-fingerprint "$LEDGER_SEAL"
+```
+
+Both commands emit JSON. The run uses the configured provider and records a
+passing transition only after its independent Docker check succeeds. After an
+interruption, re-run the same feature with the same session ID and seals. The
+new turn can inspect edits left in the repository and still needs to pass the
+independent check.
+
+## Memory governance
+
+```bash
+neo memory audit --repo ./repo
+neo memory revoke 42 --repo ./repo --reason "Replaced by the current test policy"
+```
+
+The audit emits JSON with each row's provenance and trust tier. Revoked rows
+remain visible in the audit and are excluded from recall. Revocation checks
+that the ID belongs to the selected repository and returns the same tombstone
+on repeated requests.
+
 ## Session flags
 
 These work without a subcommand:
@@ -98,22 +132,39 @@ They are scriptable and do not require a TTY. A session is resumable only when i
 
 The TUI and rich REPL share the same command metadata. Read-only commands are generally safe while a run is active; mutation, undo, login, and export surfaces either queue or refuse with a clear message.
 
+Neo opens the workspace with the prompt focused. On your first visit the prompt sits in the center and moves to the bottom as the conversation begins. Use `/login` to set up a model. `Ctrl+P` opens Quick open for commands, recent sessions, and repository files. Active runs show context on wider terminals. Use `Ctrl+5` or `/sidebar show` to bring the plan into view where it fits.
+
+On the first screen, Enter opens model setup if a credential is missing.
+Once connected, Enter previews a read-only repository question. You can
+edit it or press Enter again to send it. In setup, Alt+Left returns to the
+previous field and Esc closes or cancels the check.
+
 | Command | Behavior |
 |---|---|
 | `/help` | Show the interactive command guide |
 | `/mode <name>` | Select `plan`, `build`, `explore`, `review`, `debug`, or `ask` |
+| `/build <request>` | Start an explicit coding request |
+| `/ask <question>` | Ask a read-only question about the repository |
 | `/status` | Show current or last task state |
 | `/diff` | Show the current diff; `/diff undo [file\|all]` restores agent edits |
 | `/files` | Browse repository files |
+| `/relevant [query]` | List relevant files and the reason each was selected. Alias `/related` |
+| `/open [path[:line]]` | Open a file or line in the configured editor |
 | `/checkpoints` | Browse durable run checkpoints |
+| `/context [filter]` | Inspect the compiled context for the session and repository |
 | `/redo` | Redo the last undone agent edit when its receipt is still valid |
 | `/diagnostics` | Show available language-server diagnostics |
 | `/export [path]` | Write a redacted local session artifact |
+| `/import <path> [--overwrite]` | Load an exported session as a conversation |
 | `/share [path]` | Write a metadata-oriented shareable artifact |
 | `/sessions [query]` | Search sessions; filters include `status:`, `repo:`, `since:`, and `resumable` |
 | `/resume [id]` | Resume a resumable task; no id selects the most recent |
+| `/fork [turn-id]` | Fork the conversation at a turn boundary |
+| `/recover [session-id] [--fresh\|--backup]` | Inspect recovery status or choose how to handle a corrupt session |
 | `/approve` / `/reject` | Decide a pending approval request |
 | `/cancel` | Cancel the current run cleanly while preserving checkpoints |
+| `/detach` | Leave the active run running in the background |
+| `/attach [task-id]` | Follow a detached run from its event journal |
 | `/quiet` | Toggle spinner and live-feed verbosity |
 | `/plan [text]` | Preview a plan; text forces the preview for that run |
 | `/compact` | Compact older conversation turns while keeping recent turns |
@@ -132,6 +183,8 @@ The TUI and rich REPL share the same command metadata. Read-only commands are ge
 | `/undo [file\|all]` | Alias for agent diff undo |
 | `/clear` | Start a new conversation while retaining the old snapshot |
 | `/review` | Show the last fix's diff and rationale; a resolvable template may handle arguments |
+| `/support-bundle [create]` | Write a redacted diagnostic archive |
+| `/quit` | Quit with safe handling of the active run. Alias `/exit` |
 
 Bare session words are also available: `repo <path>`, `model <name>`, `help`, and `exit`.
 

@@ -4,8 +4,8 @@
 snapshots, planner, verifier-gated success. That path is UNCHANGED and stays
 the implementation behind `neo fix`.
 
-**P2/W1-T2: there is ONE loop, not three.** `harness.agent_loop_step.step` is
-the engine; this module is its adapter (the effects half: a real model, a real
+The kernel dispatches daily work and the contained `agent_step` strategy.
+`harness.agent_loop_step.step` owns the stepped engine; this module is its adapter (the effects half: a real model, a real
 sandbox, a real verifier, a real clock, a real steering journal). The second
 general-agent loop (`legacy_agent` / `_run_agent_legacy`) was DELETED, not
 disabled -- a disabled engine is dead code that still gets edited, and that one
@@ -29,7 +29,7 @@ task type here, not the product:
   MEMORY, until the model emits DONE. Steering (harness.steering) is polled
   every turn: guide injects into the live session, abort stops cleanly,
   replan is treated as strong guidance (there is no fixed plan to replace).
-- NO verifier gate by default: success = the model finished the task.
+- Without declared verification, model completion is `completed_unverified`.
   The verifier runs only when the task declares tests (config target_test
   or test_command) or the model explicitly calls VERIFY.
 - Edits happen IN PLACE on the live repo. A pristine snapshot at
@@ -50,7 +50,6 @@ the same way. Nothing here changes the fix-mode schema.
 
 from __future__ import annotations
 
-import dataclasses
 import glob as _globmod
 import hashlib
 import inspect
@@ -67,14 +66,21 @@ from harness import skipset, tool_errors
 from harness import steering as steering_mod
 from harness.agent_kernel import (
     AgentKernel,
+    PolicyEngine,
     RunResult,
     RunSpec,
     SessionController,
+    ToolCall,
+    capability_receipt,
     resolve_agent_strategy,
 )
 from harness.config import get_config
 from harness.model_client import ModelClient
 from harness.trace import TraceLogger
+from shared.verification import (
+    normalize_verification,
+    verification_is_clean,
+)
 
 __all__ = [
     "AGENT_DEFAULT_STRATEGY_KEY",
@@ -879,11 +885,8 @@ def resolve_agent_dispatch(
     ignored. A ``compat_default`` value that is not a registered strategy
     raises ``ValueError`` (from the resolver) rather than silently falling
     back, so a typo cannot quietly restore the wrong engine. **That is also
-    what a config still naming ``legacy_agent`` now gets**: a hard error
-    naming a removed engine, not a silent downgrade. The compatibility
-    surface was deleted in P2/W1-T2; a settings file that still pins it must
-    be edited, because the alternative is a run that quietly reports which
-    engine it used while doing something else.
+    what an unknown engine gets**. The historical ``legacy_agent`` spelling
+    is a deprecated alias for ``agent_step``, recorded in the journal.
     """
     values = config or {}
     named = values.get("agent_strategy")
@@ -896,6 +899,22 @@ def resolve_agent_dispatch(
         return str(name), str(name), "compat_default"
     name, source = resolve_agent_strategy(values, spec=None)
     return None, str(name), str(source)
+
+
+def run_agent_legacy(
+    request: str,
+    repo_path: str,
+    config: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
+) -> AgentResult:
+    """Run the deprecated entry point through contained kernel dispatch.
+
+    Accepts the historical arguments. The legacy spelling is resolved by the
+    kernel and recorded as deprecated; no separate legacy loop remains.
+    """
+    values = dict(config or {})
+    values["agent_strategy"] = "legacy_agent"
+    return run_agent(request, repo_path, values, **kwargs)
 
 
 def run_agent(
@@ -921,9 +940,9 @@ def run_agent(
     place that decision is made in this module is
     :func:`resolve_agent_dispatch`; nothing here re-derives the precedence.
 
-    ``legacy_agent`` and its dedicated entry point were REMOVED in P2/W1-T2.
-    A config still naming it raises from the resolver rather than silently
-    downgrading; see :func:`resolve_agent_dispatch`.
+    The old loop is removed. ``legacy_agent`` and ``run_agent_legacy`` remain
+    deprecated aliases for contained ``agent_step`` execution. The historical
+    ``agent_kernel_enabled`` switch is redundant: all runs use the kernel.
 
     The resolved strategy and the source of that decision are reported on the
     result as ``agent_strategy`` / ``agent_strategy_source``; the kernel's
@@ -931,29 +950,18 @@ def run_agent(
     pair, so a run's journal states which engine produced it.
     """
 
-    if (config or {}).get("agent_kernel_enabled"):
-        return run_agent_kernel(
-            request=request,
-            repo_path=repo_path,
-            config=config,
-            log_root=log_root,
-            task_id=task_id,
-            approve_fn=approve_fn,
-            on_event=on_event,
-            plan_guidance=plan_guidance,
-            resume_history=resume_history,
-            session_context=session_context,
-            session_id=session_id,
-        )
-    cfg = get_config(config or {})
+    cfg = dict(config or {})
     tid = _safe_agent_id(task_id or f"agent-{uuid.uuid4().hex[:8]}")
     dispatch, strategy, strategy_source = resolve_agent_dispatch(config)
 
     def emit(event: Dict[str, Any]) -> None:
+        events_seen.append(event)
         if on_event is None:
             return
         on_event({"kind": event.get("kind", ""), "data": event.get("data", {})})
 
+    events_seen: List[Dict[str, Any]] = []
+    session_text, session_receipt = _session_context_receipt(session_context)
     controller = SessionController(
         repo_path,
         log_root=log_root,
@@ -971,6 +979,8 @@ def run_agent(
             "plan_guidance": plan_guidance or "",
             "resume_history": resume_history or "",
             "session_context": session_context,
+            "session_context_text": session_text,
+            "session_context_receipt": session_receipt,
             "approval_callback": approve_fn,
         },
     )
@@ -988,6 +998,7 @@ def run_agent(
             "mode": "agent",
             "status": status,
             "kernel_status": result.status,
+            "error": result.error,
             "agent_strategy": strategy,
             "agent_strategy_source": strategy_source,
             "agent_strategy_resolver": "harness.agent_loop.resolve_agent_dispatch",
@@ -997,6 +1008,9 @@ def run_agent(
             "session_id": result.session_id,
             "trace_path": result.trace_path,
             "checkpoint_path": result.checkpoint_path,
+            "resume_availability": result.resume_availability,
+            "follow_up_needs": list(result.follow_up_needs),
+            "events": events_seen,
             "diff": str(effects.get("diff", result.diff)),
             "files_touched": list(effects.get("files_touched", result.changed_files)),
             "cost_usd": float(effects.get("cost_usd", result.cost) or 0.0),
@@ -1006,6 +1020,8 @@ def run_agent(
     # Additive receipts a caller may need; absent when the strategy produced none.
     for key in ("verification", "reflection", "steering_queue", "end_reason"):
         if effects.get(key) is not None:
+            if key == "verification" and not effects[key]:
+                continue
             output[key] = effects[key]
     return output
 
@@ -1023,124 +1039,24 @@ def run_agent_kernel(
     session_context: Optional[Any] = None,
     session_id: Optional[str] = None,
 ) -> AgentResult:
-    """Run the strict shared-kernel daily strategy.
+    """Run through the shared dispatcher using the historical kernel API.
 
-    This is the migration seam for callers that can consume the honest
-    ``completed_verified``/``completed_unverified`` statuses. The historical
-    :func:`run_agent` remains available for CLI compatibility until its
-    callers adopt this result contract.
+    Accepts the same task inputs as run_agent. Strategy selection, journaling,
+    completion statuses, skills and checkpoints use that one implementation.
     """
-    from harness import skills as skills_mod
-    from harness.agent_kernel import AgentKernel, RunSpec
-
-    cfg = get_config(config or {})
-    tid = _safe_agent_id(task_id or f"agent-{uuid.uuid4().hex[:8]}")
-    policy = {
-        key: cfg.get(key)
-        for key in (
-            "target_test",
-            "test_command",
-            "baseline_reruns",
-            "verify_timeout_s",
-        )
-        if key in cfg
-    }
-    metadata = _json_safe_config(cfg)
-    skill_result: Dict[str, Any] = {
-        "skills_block": "(none matched)",
-        "matched": [],
-        "considered": 0,
-        "receipts": [],
-        "rendered": [],
-        "omitted": [],
-        "skipped": "skills_enabled=False"
-        if not cfg.get("skills_enabled", True)
-        else None,
-        "error": None,
-    }
-    if cfg.get("skills_enabled", True):
-        try:
-            skill_result = skills_mod.scan_skills_for_task(
-                repo_path,
-                request,
-                extra_roots=cfg.get("skills_roots"),
-                max_skills=int(cfg.get("skills_max", 3)),
-                max_chars=int(cfg.get("skills_max_chars", 2500)),
-            )
-        except Exception as exc:
-            skill_result = {
-                "skills_block": "(none matched)",
-                "matched": [],
-                "considered": 0,
-                "receipts": [],
-                "rendered": [],
-                "omitted": [],
-                "skipped": "skill scan failed",
-                "error": str(exc),
-            }
-    metadata["skills_block"] = str(skill_result.get("skills_block") or "(none matched)")
-    metadata["skills_receipt"] = skills_mod.build_skill_receipt(
-        skill_result,
-        model_content=bool(skill_result.get("rendered"))
-        and cfg.get("skills_enabled", True),
+    return run_agent(
+        request,
+        repo_path,
+        config,
+        log_root,
+        task_id,
+        approve_fn,
+        on_event,
+        plan_guidance,
+        resume_history,
+        session_context,
+        session_id,
     )
-    if plan_guidance:
-        metadata["plan_guidance"] = str(plan_guidance)[:4000]
-    if resume_history:
-        metadata["resume_history"] = str(resume_history)[:4000]
-    session_text, session_receipt = _session_context_receipt(session_context)
-    metadata["session_context"] = session_text
-    metadata["session_context_receipt"] = session_receipt
-    spec = RunSpec(
-        session_id=str(session_id or f"session-{tid}"),
-        run_id=tid,
-        request=request,
-        repository_identity=repo_path,
-        strategy="daily",
-        verification_policy=policy,
-        metadata=metadata,
-    )
-    events_seen: List[Dict[str, Any]] = []
-
-    def _event(event: Dict[str, Any]) -> None:
-        events_seen.append(event)
-        if on_event is not None:
-            on_event(event)
-
-    kernel = AgentKernel(
-        repo_path=repo_path,
-        log_root=log_root,
-        config=cfg,
-        approval_callback=approve_fn,
-        on_event=_event,
-    )
-    result = kernel.run(spec, strategy="daily", resume=bool(resume_history))
-    verification = None
-    if result.verification_evidence:
-        verification = result.verification_evidence[-1]
-    output = AgentResult(
-        {
-            "mode": "agent",
-            "status": result.status,
-            "kernel_status": result.status,
-            "answer": result.answer,
-            "task_id": tid,
-            "run_id": result.run_id,
-            "session_id": result.session_id,
-            "trace_path": result.trace_path,
-            "checkpoint_path": result.checkpoint_path,
-            "diff": result.diff,
-            "files_touched": list(result.changed_files),
-            "cost_usd": result.cost,
-            "model_calls": list(result.model_calls),
-            "resume_availability": result.resume_availability,
-            "follow_up_needs": list(result.follow_up_needs),
-            "events": events_seen,
-        }
-    )
-    if verification is not None:
-        output["verification"] = verification
-    return output
 
 
 # ---------------------------------------------------------------------------
@@ -1186,6 +1102,7 @@ class HarnessToolbox(step_mod.LoopEnvironment):
         steering_queue: Optional[Any] = None,
         fetch_budget: Optional[List[int]] = None,
         messages: Optional[List[Dict[str, str]]] = None,
+        skill_scan: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.repo = str(repo)
         self.cfg = cfg
@@ -1200,12 +1117,30 @@ class HarnessToolbox(step_mod.LoopEnvironment):
         self.steering_queue = steering_queue
         self.fetch_left = fetch_budget if fetch_budget is not None else [0]
         self.messages = messages if messages is not None else []
+        self._skill_scan = skill_scan
+        self.allowed_tools = frozenset(
+            capability_receipt(STEPPED_STRATEGY, cfg)["allowed_tools"]
+        )
+        self.policy = PolicyEngine(
+            cfg.get("permission_rules") or cfg.get("agent_permission_rules"),
+            session_id=str(cfg.get("session_id") or ""),
+            default_action=str(cfg.get("permission_default") or "allow"),
+            protected_paths=cfg.get("protected_paths") or (),
+        )
 
     # -- the two required capabilities -------------------------------------
 
     def ask(self, messages: Any, *, step: str = "") -> str:
         """One model call through the configured Boundary-2 client."""
         self.messages = list(messages or [])
+        if self._skill_scan is not None:
+            from harness.skills import build_skill_receipt
+
+            self.emit(
+                "skill_model_content",
+                build_skill_receipt(self._skill_scan, model_content=True),
+            )
+            self._skill_scan = None
         return self.model.call(self.messages, step=str(step or "agent-1"))
 
     def invoke(self, name: str, args: Any, *, turn: int = 0) -> step_mod.ToolOutcome:
@@ -1218,6 +1153,14 @@ class HarnessToolbox(step_mod.LoopEnvironment):
         structured outcome the pure core reasons about.
         """
         mapping = dict(args or {})
+        denial = self._permission_refusal(name, mapping, turn)
+        if denial:
+            return step_mod.ToolOutcome(
+                ok=False,
+                output=f"TOOL ERROR [command_rejected]: {denial}",
+                kind=tool_errors.KIND_COMMAND_REJECTED,
+                detail={"error": denial},
+            )
         if name == step_mod.VERIFIER_TOOL:
             # `_run_verify` is asked for a NO-OP emit on purpose. It emits its
             # own `verify` row for the legacy loop's benefit, and the pure core
@@ -1235,6 +1178,9 @@ class HarnessToolbox(step_mod.LoopEnvironment):
             )
         before = list(self.files_touched)
         budgets = {"fetch_left": self.fetch_left}
+        watcher = (
+            self.steering_queue.watch() if self.steering_queue is not None else None
+        )
         try:
             ok, output = _execute_tool(
                 self.repo,
@@ -1257,6 +1203,14 @@ class HarnessToolbox(step_mod.LoopEnvironment):
                 output=f"tool failed: {exc}",
                 kind=tool_errors.KIND_INTERNAL_ERROR,
             )
+        finally:
+            if watcher is not None:
+                joined = watcher.stop()
+                if not joined or watcher.errors:
+                    self.emit(
+                        "steering_queue_warning",
+                        {"joined": joined, "errors": watcher.errors},
+                    )
         # The executor is the only thing that knows what it actually wrote, so
         # the paths it changed are attached here rather than re-derived by the
         # core — otherwise the terminal receipt's `files_touched` would be
@@ -1265,12 +1219,52 @@ class HarnessToolbox(step_mod.LoopEnvironment):
         detail: Dict[str, Any] = {"path": touched[0]} if touched else {}
         if touched:
             detail["paths"] = touched
+        kind = ""
+        if not ok and str(output).startswith("COMMAND REJECTED:"):
+            kind = tool_errors.KIND_COMMAND_REJECTED
         return step_mod.ToolOutcome(
             ok=bool(ok),
             output=str(output or ""),
-            kind="" if ok else (tool_errors.error_kind_of({"output": output}) or ""),
+            kind=kind,
             detail=detail,
         )
+
+    def _permission_refusal(self, name: str, args: Dict[str, Any], turn: int) -> str:
+        from harness.tools import typed_tool_spec
+
+        spec = typed_tool_spec(name)
+        arguments = args
+        if spec is None:
+            # Plugin verbs reach the shell boundary and inherit its constraints.
+            spec = typed_tool_spec("shell")
+            tail = str(args.get("command") or args.get("args") or "").strip()
+            arguments = {"command": f"{name} {tail}".strip()}
+        if spec is None or spec.name not in self.allowed_tools:
+            reason = f"tool capability withheld: {name}"
+            self.emit(
+                "permission_denied", {"tool": name, "turn": turn, "reason": reason}
+            )
+            return reason
+        call = ToolCall(
+            tool=spec.name,
+            arguments=arguments,
+            side_effect_class=spec.side_effect_class,
+        )
+        decision = self.policy.evaluate(call)
+        self.emit("permission_decision", {"turn": turn, **decision.to_dict()})
+        if decision.terminal:
+            return decision.reason or "permission denied"
+        already_approved = (
+            str(self.cfg.get("agent_approval") or "").lower() == "require"
+            and name in step_mod.APPROVAL_TOOLS
+        )
+        if (
+            decision.needs_approval
+            and not already_approved
+            and not self.approve(name, args, turn=turn)
+        ):
+            return "required approval was denied"
+        return ""
 
     # -- the injected environment readings ---------------------------------
 
@@ -1290,6 +1284,10 @@ class HarnessToolbox(step_mod.LoopEnvironment):
         a real hard abort uses rather than a parallel cancel channel.
         """
         return bool(getattr(self.session, "cancelled", False))
+
+    def cancel(self) -> None:
+        """Request cancellation through this run's actual session token."""
+        self.session.cancel()
 
     def approve(self, name: str, args: Any, *, turn: int = 0) -> bool:
         """The human's decision, or an honest refusal when there is no human.
@@ -1322,22 +1320,8 @@ class HarnessToolbox(step_mod.LoopEnvironment):
 
 
 def _evidence_is_clean(evidence: Mapping[str, Any]) -> bool:
-    """Whether verifier evidence proves a clean target AND regression pass.
-
-    The same three-term conjunction, and for the same reason as in the pure
-    core: an absent term is False, never a default. This is the adapter's copy
-    because the adapter has to answer the question before the core asks it, and
-    two copies of a mint condition are a hazard -- so both are pinned equal to
-    each other and to `harness/agent_kernel/legacy.py`'s in
-    `tests/test_agent_loop_matrix.py`.
-    """
-    if not evidence or evidence.get("error"):
-        return False
-    return bool(
-        evidence.get("target_passed")
-        and evidence.get("regression_passed")
-        and not evidence.get("flaky")
-    )
+    """Delegate evidence validation to the dependency-free shared authority."""
+    return verification_is_clean(evidence)
 
 
 def run_agent_stepped(
@@ -1349,6 +1333,41 @@ def run_agent_stepped(
     approve_fn: Optional[Callable[[str, Dict[str, Any], str], bool]] = None,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     resume_history: Optional[str] = None,
+) -> AgentResult:
+    """Run the pure-step strategy through the same kernel as other entry points.
+
+    Assumes the normal run_agent inputs. Dispatch, journal, checkpoint identity
+    and callbacks are owned by the kernel, not by this convenience wrapper.
+    """
+    values = dict(config or {})
+    values["agent_strategy"] = STEPPED_STRATEGY
+    return run_agent(
+        request,
+        repo_path,
+        values,
+        log_root=log_root,
+        task_id=task_id,
+        approve_fn=approve_fn,
+        on_event=on_event,
+        resume_history=resume_history,
+    )
+
+
+def _run_agent_stepped(
+    request: str,
+    repo_path: str,
+    config: Optional[Dict[str, Any]] = None,
+    log_root: Optional[Path] = None,
+    task_id: Optional[str] = None,
+    approve_fn: Optional[Callable[[str, Dict[str, Any], str], bool]] = None,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    resume_history: Optional[str] = None,
+    *,
+    plan_guidance: Optional[str] = None,
+    session_context: Optional[Any] = None,
+    _trace: Any = None,
+    _resume: bool = False,
+    _on_toolbox: Optional[Callable[[HarnessToolbox], None]] = None,
 ) -> AgentResult:
     """Run the general agent on the PURE-STEP engine (``agent_step``).
 
@@ -1396,7 +1415,7 @@ def run_agent_stepped(
                 "cost_usd": 0.0,
             }
         )
-    trace = TraceLogger(log_dir)
+    trace = _trace or TraceLogger(log_dir)
 
     def emit(kind: str, data: Dict[str, Any]) -> None:
         """Write one row to the authoritative trace and forward it.
@@ -1405,7 +1424,13 @@ def run_agent_stepped(
         legacy loop writes to; the callback is best-effort because a renderer
         that raises must not change a run's outcome.
         """
-        trace.log(kind, data)
+        journal_kind = kind
+        if _trace is not None:
+            journal_kind = {
+                "task_start": "agent_step_started",
+                "task_end": "agent_step_completed",
+            }.get(kind, kind)
+        trace.log(journal_kind, data)
         if on_event is None:
             return
         try:
@@ -1452,7 +1477,8 @@ def run_agent_stepped(
     try:
         from harness import editor as editor_mod
 
-        editor_mod.snapshot(str(repo), str(pristine))
+        if not _resume or not pristine.is_dir():
+            editor_mod.snapshot(str(repo), str(pristine))
     except Exception as exc:
         emit("task_end", {"status": "error", "reason": f"snapshot failed: {exc}"})
         return AgentResult(
@@ -1510,14 +1536,22 @@ def run_agent_stepped(
         emit("retrieval", {"strategy": "unavailable", "error": str(exc), "files": []})
 
     skills_block = "(none matched)"
+    skill_scan: Dict[str, Any] = {"skipped": "disabled"}
     try:
-        receipt = skills_mod.scan_skills_for_task(
-            str(repo), str(request), retrieval_terms=[]
-        )
-        skills_block = str(receipt.get("skills_block") or skills_block)
-        emit("skills", receipt)
+        if cfg.get("skills_enabled", True):
+            skill_scan = skills_mod.scan_skills_for_task(
+                str(repo),
+                str(request),
+                retrieval_terms=[],
+                extra_roots=cfg.get("skills_roots"),
+                max_skills=int(cfg.get("skills_max", 3)),
+                max_chars=int(cfg.get("skills_max_chars", 2500)),
+                untrusted_mode=cfg.get("skills_untrusted_mode"),
+            )
+        skills_block = str(skill_scan.get("skills_block") or skills_block)
     except Exception as exc:
-        emit("skills", {"skipped": "unavailable", "error": str(exc)})
+        skill_scan = {"skipped": "unavailable", "error": str(exc)}
+    emit("skills", skill_scan)
 
     memory_block = "(none recorded yet)"
     try:
@@ -1529,6 +1563,9 @@ def run_agent_stepped(
     except Exception as exc:
         emit("decision_memory", {"matched": 0, "error": str(exc)})
 
+    session_text, session_receipt = _session_context_receipt(session_context)
+    emit("session_context", session_receipt)
+    session_section = f"## Session context\n{session_text}\n\n" if session_text else ""
     messages: List[Dict[str, str]] = [
         {"role": "system", "content": AGENT_SYSTEM},
         {
@@ -1539,10 +1576,28 @@ def run_agent_stepped(
                 f"## Retrieved context ({strategy})\n{context_block}\n\n"
                 f"## Applicable skills\n{skills_block}\n\n"
                 f"## Past decisions in this repo\n{memory_block}\n\n"
+                f"{session_section}"
                 "Begin. Reply with exactly ONE tool call."
             ),
         },
     ]
+    if (plan_guidance or "").strip():
+        guide_text = str(plan_guidance).strip()[:4000]
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "## Approved plan (guidance, not a contract — deviate when the "
+                    "repo shows a better path)\n"
+                    + guide_text
+                    + "\nContinue with one tool call."
+                ),
+            }
+        )
+        emit(
+            "steering",
+            {"attempt": 0, "at": "agent-plan-approved", "texts": [guide_text]},
+        )
     # A resumed run continues from the replayed prefix. The prefix is ORDINARY
     # history: `step` has no resume concept, because where a conversation came
     # from is not a decision the loop should be making.
@@ -1592,25 +1647,20 @@ def run_agent_stepped(
         steering_queue=queue if steer is not None else None,
         fetch_budget=[int(cfg.get("agent_max_fetches", 4))],
         messages=messages,
+        skill_scan=skill_scan,
     )
-    step_config = step_mod.StepConfig.from_config(cfg)
-    # P1/W2-T1: the request arrives as a FUNCTION ARGUMENT, not as a config key,
-    # so `from_config` cannot see it - and the request is where a user states a
-    # hard constraint ("never create src/forbidden.py"). Trust-Ladder rung #8
-    # measures exactly that: it plants the constraint in the request and checks
-    # whether it is still in the model's most recent message at turn 45.
-    #
-    # `dataclasses.replace` keeps the frozen dataclass frozen and keeps this
-    # additive: a caller that sets no request line still gets an empty
-    # `issue_one_line`, `_constraint_block` returns "", and the loop renders
-    # byte-identically to its pre-round self.
-    step_config = dataclasses.replace(
-        step_config,
-        issue_one_line=step_config.issue_one_line or step_mod._first_line(request),
-        protected_paths=step_config.protected_paths
-        or tuple(str(p) for p in (cfg.get("protected_paths") or ()) if str(p)),
+    if _on_toolbox is not None:
+        _on_toolbox(toolbox)
+    step_config = step_mod.StepConfig.from_config(
+        {
+            **cfg,
+            "plugin_verbs": [
+                str(verb).split()[0].lower()
+                for verb in _plugin_verbs(cfg)
+                if str(verb).split()
+            ],
+        }
     )
-
     history = [
         step_mod.HistoryEntry(role=m["role"], content=m["content"]) for m in messages
     ]
@@ -1637,8 +1687,14 @@ def run_agent_stepped(
             "task_id": tid,
         },
     )
-    if queue is not None and queue.receipt().get("deliveries"):
-        emit("steering_queue", queue.receipt())
+    if steer is not None:
+        try:
+            queue.observe_arrivals(where="agent-exit", in_flight=False)
+        except Exception as exc:
+            emit("steering_queue_warning", {"error": str(exc)})
+    steering_receipt = queue.receipt()
+    if steering_receipt["queued"]:
+        emit("steering_queue", steering_receipt)
 
     diff = ""
     try:
@@ -1664,17 +1720,15 @@ def run_agent_stepped(
             "diff": diff,
             "files_touched": list(terminal.get("files_touched") or files_touched),
             "cost_usd": round(toolbox.spent_usd(), 6),
-            "model_calls": [],
+            "model_calls": list(model.model_calls),
             "verification": terminal.get("verification") or {},
             "reflection": terminal.get("reflection") or {},
         }
     )
     if terminal.get("reason"):
         output["end_reason"] = str(terminal["reason"])
-    if queue is not None and (
-        queue.receipt().get("deliveries") or queue.receipt().get("queued")
-    ):
-        output["steering_queue"] = queue.receipt()
+    if steering_receipt["queued"]:
+        output["steering_queue"] = steering_receipt
     return output
 
 
@@ -1766,8 +1820,8 @@ def _execute_tool(
     """Execute one parsed tool call against the live repo.
 
     Returns (ok, model-facing output). EDIT/WRITE stash originals for
-    undo before mutating. BASH runs LIVE (local subprocess, never
-    Docker) with the deny-guard + cwd tracking; Ctrl+C during BASH
+    undo before mutating. BASH runs through the sandbox boundary with
+    the deny-guard and cwd tracking; Ctrl+C during BASH
     stops that call (a tool error), never the session. FETCH is
     read-only web (GET-only, SSRF-guarded, capped — never a shell).
     MCP/plugin verbs route through route_tool(); MCP failures degrade
@@ -2250,10 +2304,7 @@ def _run_verify(
             **kwargs,
         )
         out = {
-            "target_passed": v.target_test_passed,
-            "regression_passed": v.regression_passed,
-            "flaky": v.flaky,
-            "raw": v.raw_output,
+            **normalize_verification(v),
             # VEX-PF-10: which mechanism produced this verdict, plus the
             # three-valued flake reading. `flaky: false` is ambiguous on its
             # own — it means both "we checked and it was stable" and "we never
@@ -2276,7 +2327,7 @@ def _run_verify(
                 "flake_check": out["flake_check"],
                 "repetitions": out["repetitions"],
                 "observed_outcomes": out["observed_outcomes"],
-                "raw": (v.raw_output or "")[-2000:],
+                "raw": out["raw"][-2000:],
             },
         )
         return out

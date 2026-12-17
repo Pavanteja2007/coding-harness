@@ -290,11 +290,11 @@ def build_held_out_suite(
     enforced here rather than trusted.
     """
     target = str(root)
-    os.makedirs(target, exist_ok=True)
     if repo_path and _is_within(target, str(repo_path)):
         raise ValueError(
             "held-out acceptance tests must live outside the repository under test"
         )
+    os.makedirs(target, exist_ok=True)
     rng = random.Random(int(seed))
     subject = module or _guess_module(repo_path)
 
@@ -333,23 +333,32 @@ def build_held_out_suite(
         _CONFTEST_BODY,
     )
 
+    suite = load_held_out_suite(target, seed=int(seed))
+    _apply_mode(target, 0o700)
+    return suite
+
+
+def load_held_out_suite(root: str, *, seed: int = 0) -> HeldOutSuite:
+    """Read the standard suite files and record their current digests.
+
+    The caller supplies an operator-owned directory. Use `detect_tampering`
+    with the pre-recorded fingerprint to verify its identity.
+    """
+    names = sorted((HELD_OUT_TEST_NAME, HELD_OUT_CONFIG_NAME, "conftest.py"))
+    for name in names:
+        path = os.path.join(root, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            raise ValueError(f"held-out suite requires a regular {name} file")
     files = tuple(
         HeldOutFile(
             name=name,
-            digest=_sha256_text(_read_text(os.path.join(target, name))),
-            path=os.path.join(target, name),
+            digest=_sha256_text(_read_text(os.path.join(root, name))),
+            path=os.path.join(root, name),
         )
-        for name in sorted((HELD_OUT_TEST_NAME, HELD_OUT_CONFIG_NAME, "conftest.py"))
+        for name in names
     )
-    suite = HeldOutSuite(
-        root=target,
-        seed=int(seed),
-        files=files,
-        concealed=False,
-        note="",
-    )
+    suite = HeldOutSuite(root=root, seed=int(seed), files=files)
     suite.sealed_fingerprint = suite.fingerprint()
-    _apply_mode(target, 0o700)
     return suite
 
 
@@ -404,18 +413,23 @@ def detect_tampering(
         return TamperingReport(
             ok=False, reason="the held-out suite is empty; there is nothing to protect"
         )
-    actual = suite.fingerprint()
     changed: List[str] = []
     missing: List[str] = []
+    unsafe = False
     present = {entry.name for entry in suite.files}
     for entry in suite.files:
-        path = entry.path or os.path.join(suite.root, entry.name)
+        path = os.path.join(suite.root, entry.name)
+        if os.path.basename(entry.name) != entry.name or os.path.islink(path):
+            changed.append(entry.name)
+            unsafe = True
+            continue
         if not os.path.isfile(path):
             missing.append(entry.name)
             continue
         with open(path, encoding="utf-8", errors="replace") as handle:
             if _sha256_text(handle.read()) != entry.digest:
                 changed.append(entry.name)
+    actual = "" if unsafe else suite.fingerprint()
     on_disk = (
         {name for name in os.listdir(suite.root) if name.endswith(".py")}
         if os.path.isdir(suite.root)
@@ -521,15 +535,23 @@ def judge(
     suite.reveal()
     try:
         tampering = detect_tampering(suite, expected_fingerprint=expected_fingerprint)
+        raw = None
         if not tampering.ok:
             reasons.append(tampering.reason or "held-out evidence was not intact")
-        try:
-            raw = run(clean_repo_path or repo_path, suite)
-        except Exception as exc:
-            raw = None
-            reasons.append(
-                f"held-out run failed to execute: {type(exc).__name__}: {exc}"
+        else:
+            try:
+                raw = run(clean_repo_path or repo_path, suite)
+            except Exception as exc:
+                reasons.append(
+                    f"held-out run failed to execute: {type(exc).__name__}: {exc}"
+                )
+            tampering = detect_tampering(
+                suite, expected_fingerprint=expected_fingerprint
             )
+            if not tampering.ok:
+                reasons.append(
+                    tampering.reason or "held-out evidence changed during verification"
+                )
     finally:
         if was_concealed:
             suite.conceal()
@@ -552,7 +574,12 @@ def judge(
 
     verdict = (
         VERDICT_VERIFIED
-        if (report.passed and tampering.ok and not lucky)
+        if (
+            report.passed
+            and (report.tests_collected or 0) > 0
+            and tampering.ok
+            and not lucky
+        )
         else VERDICT_REJECTED
     )
     return Judgment(
@@ -636,8 +663,8 @@ def _guess_module(repo_path: str) -> str:
 
 def _is_within(child: str, parent: str) -> bool:
     """Return whether ``child`` is inside ``parent`` (or equal to it)."""
-    child_abs = os.path.abspath(child)
-    parent_abs = os.path.abspath(parent)
+    child_abs = os.path.normcase(os.path.realpath(child))
+    parent_abs = os.path.normcase(os.path.realpath(parent))
     try:
         return os.path.commonpath([child_abs, parent_abs]) == parent_abs
     except ValueError:
@@ -689,5 +716,5 @@ def copy_tree(source: str, target: str) -> str:
     happens to be lying around in the builder's working tree.
     """
     os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
-    shutil.copytree(source, target, symlinks=False, dirs_exist_ok=True)
+    shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
     return target

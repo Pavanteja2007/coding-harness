@@ -55,6 +55,7 @@ from runtime.fsutil import (
 )
 from runtime.paths import validate_path_segment
 from shared import security
+from shared.agent_contracts import AGENT_STRATEGIES, canonical_agent_strategy
 from shared.egress import egress_decision  # noqa: F401 - re-exported policy hook point
 
 __all__ = [
@@ -89,9 +90,7 @@ _MAX_CONFIG_KEYS = 64
 _MAX_SCHEDULES = 128
 _MAX_NOTE_CHARS = 512
 _DEFAULT_MAX_RUNS = 32
-_KNOWN_STRATEGIES = frozenset(
-    {"daily", "verified_fix", "planning", "question", "research", "legacy_agent"}
-)
+_KNOWN_STRATEGIES = frozenset(AGENT_STRATEGIES)
 
 
 class ScheduleError(RuntimeError):
@@ -394,9 +393,13 @@ def execution_policy(
     # 4. an unknown strategy is dropped, never guessed.
     strategy = str(requested.get("agent_strategy", "")).strip()
     if strategy:
-        if strategy in _KNOWN_STRATEGIES:
-            resolved["agent_strategy"] = strategy
-        else:
+        try:
+            selected_strategy = canonical_agent_strategy(strategy)
+        except ValueError:
+            if base.get("agent_strategy"):
+                resolved["agent_strategy"] = canonical_agent_strategy(
+                    base["agent_strategy"]
+                )
             clamped.append(
                 {
                     "key": "agent_strategy",
@@ -404,6 +407,17 @@ def execution_policy(
                     "reason": "unknown kernel strategy; the configured strategy is kept",
                 }
             )
+        else:
+            resolved["agent_strategy"] = selected_strategy
+            if selected_strategy != strategy:
+                clamped.append(
+                    {
+                        "key": "agent_strategy",
+                        "requested": strategy,
+                        "resolved": selected_strategy,
+                        "reason": "normalized kernel alias",
+                    }
+                )
     elif base.get("agent_strategy"):
         resolved["agent_strategy"] = base["agent_strategy"]
 
@@ -414,14 +428,14 @@ def execution_policy(
 
 
 def _positive(value: Any) -> Optional[float]:
-    """Return a positive float for a numeric value, else None."""
+    """Return a non-negative bound, preserving an explicitly exhausted limit."""
     if value is None or isinstance(value, bool):
         return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number > 0 else None
+    return number if number >= 0 else None
 
 
 class ScheduleRegistry:

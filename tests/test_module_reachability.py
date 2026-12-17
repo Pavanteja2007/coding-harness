@@ -245,6 +245,7 @@ def scan_reachability(root: Path) -> Dict[str, object]:
         the derived exemption set.
     """
     production: List[Path] = []
+    non_production: Set[Path] = set()
     # A package is any top-level directory carrying an ``__init__.py``, in
     # addition to the declared list. That keeps the "a new top-level directory
     # cannot silently escape the gate" property true without the gate depending
@@ -263,6 +264,9 @@ def scan_reachability(root: Path) -> Dict[str, object]:
             continue
         for path in sorted(base.rglob("*.py")):
             if any(part in _IGNORED_DIR_NAMES for part in path.parts):
+                continue
+            if path.name.startswith("test_"):
+                non_production.add(path)
                 continue
             production.append(path)
     for name in PRODUCTION_ROOT_FILES:
@@ -289,18 +293,15 @@ def scan_reachability(root: Path) -> Dict[str, object]:
                 if target != name:
                     importers[target].add(name)
 
-    production_set = set(production)
     for directory in NON_PRODUCTION_DIRECTORIES:
         base = root / directory
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob("*.py")):
-            if path in production_set:
-                continue
-            name = _module_name(path, root)
-            for dotted in _mentioned_modules(path, root):
-                for target in _with_parents(dotted, modules):
-                    test_only[target].add(f"<non-production:{name}>")
+        if base.is_dir():
+            non_production.update(base.rglob("*.py"))
+    for path in sorted(non_production - set(production)):
+        name = _module_name(path, root)
+        for dotted in _mentioned_modules(path, root):
+            for target in _with_parents(dotted, modules):
+                test_only[target].add(f"<non-production:{name}>")
 
     entry_points = {
         name
@@ -339,14 +340,21 @@ RECORDED_UNREACHED: Dict[str, str] = {
         "rename; acp/__init__ re-exports the same names from acp.models and "
         "acp.transport, so this is a duplicate surface nobody names"
     ),
+    "cli.command_args": (
+        "CLI typed template engine. The production dispatcher still uses its historical "
+        "argument substitution path. See the command-template integration handoff."
+    ),
+    "cli.command_import": (
+        "CLI command import implementation awaiting a mounted importer. "
+        "The existing session import command handles conversations."
+    ),
+    "cli.filetreepane": (
+        "CLI standalone file-tree pane. The mounted shell has its own repository browser."
+    ),
     "cli.fixtures.smoke_repo.mathutil": (
         "FIXTURE, not a module: a demo repository shipped as package data so the "
         "install/doctor smoke flows have something to install. It is meant to be "
         "read as a repository, never imported by the package"
-    ),
-    "cli.fixtures.smoke_repo.tests.test_mathutil": (
-        "FIXTURE, not a module: the failing test of the shipped smoke repository "
-        "above; same reason as cli.fixtures.smoke_repo.mathutil"
     ),
     "cli.models": (
         "the model-picker state machine. Its surfaces are cli/tui.py and "
@@ -354,20 +362,39 @@ RECORDED_UNREACHED: Dict[str, str] = {
         "concurrently, so this terminal may not wire it - see the 'Handoff to "
         "01' section of the round's AGENTS.md entries"
     ),
-    "extensions.skill_policy": (
-        "VEX-CEILING-12 shipped it and filed the wiring as a request to the "
-        "planning-path owner; nothing calls resolve_permissions/explain_selection "
-        "from production, so a skill declaration is parsed and never enforced"
+    "cli.palette": (
+        "CLI command palette implementation awaiting a shared mount. The mounted Textual "
+        "palette is implemented in cli.tui."
+    ),
+    "cli.skill_catalog": (
+        "CLI catalog renderer with standalone checks. The mounted skills commands "
+        "use the existing skill discovery and rendering path."
+    ),
+    "execution.monorepo_sandbox": (
+        "Execution diagnostics for multi-workspace projects. The Python verifier "
+        "does not call these diagnostic probes."
     ),
     "harness.approver": (
         "AGT-07 shipped ApproverAgent and filed the wiring as a request to the "
         "cli/interactive.py and cli/tui.py owners. The verifier rung now reaches "
         "the agent loop; the APPROVER does not"
     ),
+    "harness.prompt_matrix": (
+        "Harness model-family format matrix. Current production prompt selection "
+        "does not consume this experimental selector."
+    ),
+    "harness.repomap_cache": (
+        "Harness disk cache implementation with standalone tests. Production retrieval "
+        "uses its existing code-graph cache."
+    ),
     "harness.router": (
         "the Modes-round router, superseded by harness/agent_kernel's own "
         "resolve_agent_strategy as the single dispatch authority. Kept as a "
         "compatibility surface for external callers; nothing in-tree names it"
+    ),
+    "harness.substeps": (
+        "Harness P4 substep executor and evaluation seam. Current feature sessions "
+        "select one sealed feature and run the daily controller."
     ),
     "head_iv": (
         "a root-level interactive module another terminal is writing (UTF-16, "
@@ -378,6 +405,10 @@ RECORDED_UNREACHED: Dict[str, str] = {
     "memory.checkpoint_store": (
         "compatibility re-export shim left behind by the memory/checkpoints.py "
         "extraction; nothing in-tree names it"
+    ),
+    "memory.consolidation": (
+        "Memory consolidation implementation with evaluation callers. The live "
+        "memory pipeline has no scheduled consolidation caller."
     ),
     "recipes.builtin": (
         "bundled recipe DOCUMENTS (data), not a module: the directory ships "
@@ -407,11 +438,13 @@ RECORDED_UNREACHED: Dict[str, str] = {
         "compatibility re-export shim for the strict recipe YAML loader; "
         "recipes/__init__ imports recipes._yaml directly"
     ),
-    "shared.platform": (
-        "another terminal's in-flight platform-parity helpers (untracked, and it "
-        "appeared while this suite was running - which is exactly what the gate "
-        "is for). Its owner is expected to wire it; this entry fails the day it "
-        "gains an importer"
+    "runtime.session_durability": (
+        "Runtime retention and durability audit API used by the measurement lane. "
+        "The interactive session path uses its own checkpoint and session store."
+    ),
+    "shared.policy_lang": (
+        "Shared policy language and data bundle awaiting a production policy "
+        "configuration loader. Daily runs currently use the kernel's typed rules."
     ),
     "shared.security_corpus": (
         "a deterministic adversarial CORPUS for trust-boundary regressions; the "

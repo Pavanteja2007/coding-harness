@@ -126,8 +126,8 @@ async def _stop_run(app: NeoApp) -> None:
     ("size", "plan_visible", "context_visible", "split", "vertical"),
     [
         ((80, 24), False, False, False, False),
-        ((100, 30), True, False, False, False),
-        ((120, 36), True, True, False, False),
+        ((100, 30), False, False, False, False),
+        ((120, 36), False, True, False, False),
         ((200, 50), True, True, False, False),
         ((60, 24), False, False, True, False),
         ((50, 160), False, False, True, True),
@@ -260,33 +260,22 @@ def test_the_header_drops_segments_from_the_tail_in_the_anatomy_order(
 
 
 def test_startup_state_is_full_only_on_true_first_launch() -> None:
-    """Later launches use the compact actionable state without the brand hero."""
+    """First launch teaches one prompt and returns to a quieter later view."""
     first = EmptyState(
         first_launch=True,
-        version="1.0",
         repo="/tmp/example",
-        log_root="/tmp/logs",
-        model="m",
-        width=100,
+        connected=False,
     ).lines()
     later = EmptyState(
         first_launch=False,
-        version="1.0",
         repo="/tmp/example",
-        log_root="/tmp/logs",
-        model="m",
-        width=100,
+        connected=True,
     ).lines()
     first_text = _console_text(*first)
-    later_text = _console_text(*later)
-    assert (
-        "repo" in first_text
-        and "logs" in first_text
-        and "verified, not vibed" in first_text
-    )
-    assert "NEO ready" in later_text
-    assert "Ask, change, run, or debug this repo." in later_text
-    assert "verified, not vibed" not in later_text
+    assert "Working in example" in first_text
+    assert "/login" in first_text and "Set up a model" in first_text
+    assert "/files" in first_text and "Browse the repository" in first_text
+    assert later == []
 
 
 async def test_later_launch_suppresses_memory_and_session_receipts(
@@ -322,7 +311,7 @@ async def test_later_launch_suppresses_memory_and_session_receipts(
         plain = "\n".join(
             "".join(segment.text for segment in line._segments) for line in feed.lines
         )
-        assert "NEO ready" in plain
+        assert "Working in quiet-repo" not in plain
         assert "PRIVATE SESSION CONTEXT" not in plain
         assert "PRIVATE MEMORY RECEIPT" not in plain
 
@@ -740,25 +729,22 @@ async def test_the_rendered_context_rail_always_shows_the_evidence(
 @pytest.mark.parametrize(
     "size", [(120, 36), (120, 30), (120, 26), (200, 50), (100, 30)]
 )
-async def test_the_rendered_plan_rail_always_shows_its_meters(
+async def test_the_rendered_rails_share_status_and_usage(
     tmp_path, clean_tui_hooks, size: tuple[int, int]
 ) -> None:
-    """Mode, state, and cost are ON SCREEN wherever the plan rail is.
-
-    The defect: `cost`, `tools`, the unreadable-event warning, and `error`
-    were below the fold at every height where the rail appeared, because the
-    rail published a fixed 30-row column into whatever height it had.
-    """
+    """Show status in the plan rail and usage once across the visible rails."""
     app = _app(tmp_path, f"meters-{size[0]}x{size[1]}")
+    app._sidebar_mode = "show"
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         run = app.begin_live_run("audit-task-1234")
         for event in _LIVE_EVENTS:
             run.consume(event)
         app._render_side(run)
+        app._render_context(run)
         await pilot.pause()
         base = app.screen_stack[0]
-        layout = resolve_shell_layout(*size)
+        layout = resolve_shell_layout(*size, sidebar="show")
         if not layout.plan_rail_visible:
             await _stop_run(app)
             return
@@ -766,8 +752,13 @@ async def test_the_rendered_plan_rail_always_shows_its_meters(
         assert "mode" in status, (
             f"the rail's meters are not on screen at {size}:\n{_frame(app)}"
         )
-        assert "cost" in status, f"the cost is not on screen at {size}:\n{_frame(app)}"
-        assert "calls" in status
+        assert "state" in status
+        usage = _row(app, "#neo-context-usage") if layout.context_rail_visible else status
+        assert "cost" in usage, f"the cost is not on screen at {size}:\n{_frame(app)}"
+        assert "calls" in usage
+        if layout.context_rail_visible:
+            assert "cost" not in status
+            assert "calls" not in status
         for key, selector in (("status", "#neo-side-status"), ("plan", "#neo-todo")):
             assert (
                 app._rail_allocation.get(key) == base.query_one(selector).region.height

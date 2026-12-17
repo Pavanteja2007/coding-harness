@@ -995,7 +995,9 @@ class QueuedSteering:
 
     # -- producer-observant side (the watcher) ----------------------------
 
-    def observe_arrivals(self, *, where: str = "in_flight") -> List[int]:
+    def observe_arrivals(
+        self, *, where: str = "in_flight", in_flight: bool = True
+    ) -> List[int]:
         """Record every PENDING seq not yet recorded as queued. Returns the
         newly recorded seqs, in journal order.
 
@@ -1003,6 +1005,7 @@ class QueuedSteering:
         the watcher's: a seq is recorded once, whichever caller sees it
         first. Order is the journal's (seq), which is the order the user
         typed, so a burst recorded by one poll keeps its order.
+        Set ``in_flight=False`` when recording pending arrivals at run exit.
 
         Raises whatever `buffer.pending()` raises â€” see the note on the
         `pending()` call. This is the only method that can, and its only
@@ -1025,8 +1028,9 @@ class QueuedSteering:
                 if self.first_arrival_at is None:
                     self.first_arrival_at = self.queued_at[ev.seq]
             fresh.append(ev.seq)
-            with self._lock:
-                self.watched.add(ev.seq)
+            if in_flight:
+                with self._lock:
+                    self.watched.add(ev.seq)
             self._write_queue_row(ev, where=where, seen_at=self.queued_at[ev.seq])
         return fresh
 

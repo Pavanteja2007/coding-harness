@@ -421,6 +421,23 @@ class TestWizard:
         assert seen["api_key"] == "ollama"
         assert seen["api_base"] == "http://localhost:11434/v1"
 
+    def test_openrouter_health_keeps_the_model_owner_and_accepts_reasoning(self, monkeypatch):
+        import litellm
+
+        def completion(**kwargs):
+            wire_model, route, *_ = litellm.get_llm_provider(
+                kwargs["model"], api_base=kwargs["api_base"]
+            )
+            assert (wire_model, route) == ("openai/gpt-4o-mini", "openrouter")
+            return SimpleNamespace(choices=[
+                SimpleNamespace(message=SimpleNamespace(content=None, reasoning_content="ok"))
+            ])
+
+        monkeypatch.setattr(litellm, "completion", completion)
+        assert ob.test_credentials(
+            "openai", "openai/gpt-4o-mini", "fixture-key", "https://openrouter.ai/api/v1"
+        ) == (True, "")
+
 
 # ---------------------------------------------------------------------------
 # Flag-command gates: exit 4, never prompt
@@ -552,6 +569,70 @@ async def _wait_for(pilot, cond, tries=100):
 
 class TestTuiOnboard:
     @pytest.mark.anyio
+    async def test_enter_opens_setup_and_escape_returns_to_the_workspace(
+        self, tmp_path, _tui_hooks_clean
+    ):
+        from textual.widgets import Input
+
+        import cli.tui as t
+
+        app = _tui_app(tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            composer = app.query_one("#neo-input", Input)
+            assert "Enter to connect" in composer.placeholder
+            await pilot.press("enter")
+            assert await _wait_for(pilot, lambda: isinstance(app.screen, t._OnboardScreen))
+            await pilot.press("escape")
+            assert await _wait_for(pilot, lambda: len(app.screen_stack) == 1)
+            assert app.query_one("#neo-welcome").display
+            assert composer.has_focus
+
+    @pytest.mark.anyio
+    async def test_cancelling_a_check_discards_a_late_success(
+        self, tmp_path, _tui_hooks_clean, monkeypatch
+    ):
+        import threading
+
+        from textual.widgets import Input
+
+        started = threading.Event()
+        released = threading.Event()
+        finished = threading.Event()
+
+        def delayed_success(*args, **kwargs):
+            started.set()
+            released.wait(10)
+            finished.set()
+            return True, ""
+
+        monkeypatch.setattr(ob, "test_credentials", delayed_success)
+        app = _tui_app(tmp_path)
+        async with app.run_test() as pilot:
+            await pilot.press("enter")
+            assert await _wait_for(pilot, lambda: len(app.screen_stack) == 2)
+            modal = app.screen
+            assert await _wait_for(
+                pilot, lambda: getattr(modal.focused, "id", None) == "onboard-pick"
+            )
+            try:
+                for step in ("base", "model", "key"):
+                    await pilot.press("enter")
+                    assert await _wait_for(
+                        pilot, lambda step=step: modal._step == step and isinstance(modal.focused, Input)
+                    )
+                modal.query_one(Input).value = "fixture-key"
+                await pilot.press("enter")
+                assert await _wait_for(pilot, started.is_set)
+                await pilot.press("escape")
+                assert await _wait_for(pilot, lambda: len(app.screen_stack) == 1)
+            finally:
+                released.set()
+            assert await _wait_for(pilot, finished.is_set)
+            await pilot.pause()
+            assert "api_key" not in neoconfig.effective_settings()
+
+    @pytest.mark.anyio
     async def test_no_modal_by_default(self, tmp_path, _tui_hooks_clean):
         import cli.tui as t
 
@@ -562,11 +643,13 @@ class TestTuiOnboard:
             assert not isinstance(app.screen, t._OnboardScreen)
 
     @pytest.mark.anyio
-    async def test_modal_offers_when_no_creds(self, tmp_path, _tui_hooks_clean):
+    async def test_workspace_opens_before_provider_setup(self, tmp_path, _tui_hooks_clean):
         import cli.tui as t
 
         app = _tui_app(tmp_path, onboard_prompt=True)
         async with app.run_test() as pilot:
+            assert len(app.screen_stack) == 1
+            app._handle_line("/login")
             await pilot.pause()
             assert len(app.screen_stack) == 2
             assert isinstance(app.screen, t._OnboardScreen)
@@ -577,6 +660,8 @@ class TestTuiOnboard:
 
         app = _tui_app(tmp_path, onboard_prompt=True)
         async with app.run_test() as pilot:
+            assert len(app.screen_stack) == 1
+            app._handle_line("/login")
             modal = app.screen
             assert isinstance(modal, t._OnboardScreen)
             assert await _wait_for(
@@ -599,6 +684,8 @@ class TestTuiOnboard:
 
         app = _tui_app(tmp_path, onboard_prompt=True)
         async with app.run_test() as pilot:
+            assert len(app.screen_stack) == 1
+            app._handle_line("/login")
             await pilot.pause()
             assert isinstance(app.screen, t._OnboardScreen)
             await pilot.press("escape")
@@ -616,9 +703,14 @@ class TestTuiOnboard:
 
         app = _tui_app(tmp_path, onboard_prompt=True)
         async with app.run_test() as pilot:
+            assert len(app.screen_stack) == 1
+            app._handle_line("/login")
             await pilot.pause()
             modal = app.screen
             assert isinstance(modal, t._OnboardScreen)
+            assert await _wait_for(
+                pilot, lambda: getattr(modal.focused, "id", None) == "onboard-pick"
+            )
             await pilot.press("enter")
             assert await _wait_for(pilot, lambda: modal._step == "base")
             modal.query_one("#onboard-input", Input).value = "/help"
@@ -640,10 +732,15 @@ class TestTuiOnboard:
         monkeypatch.setattr(ob, "test_credentials", lambda *a, **k: (True, ""))
         app = _tui_app(tmp_path, onboard_prompt=True)
         async with app.run_test() as pilot:
+            assert len(app.screen_stack) == 1
+            app._handle_line("/login")
             await pilot.pause()
             modal = app.screen
             assert isinstance(modal, t._OnboardScreen)
             # pick: first option (OpenAI official) + Enter
+            assert await _wait_for(
+                pilot, lambda: getattr(modal.focused, "id", None) == "onboard-pick"
+            )
             await pilot.press("enter")
             assert await _wait_for(pilot, lambda: modal._step == "base")
             # base: official default empty + Enter
@@ -675,9 +772,14 @@ class TestTuiOnboard:
         monkeypatch.setattr(ob, "test_credentials", lambda *a, **k: next(results))
         app = _tui_app(tmp_path, onboard_prompt=True)
         async with app.run_test() as pilot:
+            assert len(app.screen_stack) == 1
+            app._handle_line("/login")
             await pilot.pause()
             modal = app.screen
             assert isinstance(modal, t._OnboardScreen)
+            assert await _wait_for(
+                pilot, lambda: getattr(modal.focused, "id", None) == "onboard-pick"
+            )
             await pilot.press("enter")
             assert await _wait_for(pilot, lambda: modal._step == "base")
             await pilot.press("enter")
@@ -690,10 +792,18 @@ class TestTuiOnboard:
                 pilot, lambda: modal._step == "key" and bool(modal._error)
             )
             assert "api_key" not in neoconfig.effective_settings()
-            modal.query_one("#onboard-input", Input).value = "sk-good"
+            await pilot.press("alt+left")
+            assert await _wait_for(pilot, lambda: modal._step == "model" and not modal._error)
+            model = modal.query_one("#onboard-input", Input)
+            assert model.value == "gpt-4o-mini"
+            model.value = "gpt-4o"
+            await pilot.press("enter")
+            assert await _wait_for(pilot, lambda: modal._step == "key")
+            modal.query_one("#onboard-input", Input).value = "/fixture-key"
             await pilot.press("enter")
             assert await _wait_for(pilot, lambda: len(app.screen_stack) == 1)
-            assert neoconfig.effective_settings()["api_key"] == "sk-good"
+            assert neoconfig.effective_settings()["api_key"] == "/fixture-key"
+            assert neoconfig.effective_settings()["model"] == "gpt-4o"
 
 
 class TestProductRoundProviderProfiles:

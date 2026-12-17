@@ -6,6 +6,12 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from shared.verification import (
+    completion_from_verification,
+    normalize_verification,
+    verification_is_clean,
+)
+
 from .checkpoints import (
     CheckpointStore,
     checkpoint_identity,
@@ -128,26 +134,14 @@ class VerifiedFixStrategy:
         self.legacy_result = legacy
         legacy_status = str(_value(legacy, "status", "failed"))
         verification = _value(legacy, "verification", None)
-        target_passed = bool(
-            _value(
-                verification,
-                "target_test_passed",
-                _value(verification, "target_passed", False),
-            )
-            if verification is not None
-            else False
-        )
-        regression_passed = bool(
-            _value(verification, "regression_passed", False)
-            if verification is not None
-            else False
-        )
-        flaky = bool(
-            _value(verification, "flaky", False) if verification is not None else False
-        )
-        clean = target_passed and regression_passed and not flaky
+        normalized = normalize_verification(verification)
+        target_passed = normalized["target_passed"]
+        regression_passed = normalized["regression_passed"]
+        flaky = normalized["flaky"]
+        verification_error = normalized.get("error", "")
+        clean = verification_is_clean(normalized)
         if legacy_status == "success" and clean:
-            status = CompletionStatus.COMPLETED_VERIFIED
+            status = completion_from_verification(normalized)
         elif legacy_status == "timeout":
             status = CompletionStatus.TIMEOUT
         elif legacy_status == "success":
@@ -161,6 +155,7 @@ class VerifiedFixStrategy:
                 "target_passed": target_passed,
                 "regression_passed": regression_passed,
                 "flaky": flaky,
+                "error": str(verification_error or ""),
                 "raw": str(
                     _value(verification, "raw_output", _value(verification, "raw", ""))
                     if verification is not None
@@ -202,7 +197,7 @@ class VerifiedFixStrategy:
             model_calls=list(_value(legacy, "model_calls", []) or []),
             error=""
             if status == CompletionStatus.COMPLETED_VERIFIED
-            else str(legacy_status),
+            else str(verification_error or legacy_status),
             metadata={"legacy_status": legacy_status},
         )
 

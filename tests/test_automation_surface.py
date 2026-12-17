@@ -69,6 +69,7 @@ ADVERTISED_ROSTER = (
     "completion",
     "dashboard",
     "doctor",
+    "feature",
     "fix",
     "memory",
     "profile",
@@ -227,7 +228,7 @@ class TestTheAutomationSurfaceIsWhatHelpShows:
         surface = _main.automation_surface()
         assert sorted(surface["advertised"]) == list(ADVERTISED_ROSTER)
         assert sorted(surface["script_forms"]) == list(SCRIPT_FORM_ROSTER)
-        assert len(ADVERTISED_ROSTER) == 16
+        assert len(ADVERTISED_ROSTER) == 17
         assert len(SCRIPT_FORM_ROSTER) == 13
         # 29 dispatchable public names -> 16 advertised + 13 script forms.
         assert len(ADVERTISED_ROSTER) + len(SCRIPT_FORM_ROSTER) == len(

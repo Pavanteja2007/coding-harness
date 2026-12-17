@@ -884,16 +884,13 @@ class TestTheContracts:
         assert text.startswith("# Progress: proj"), "the original block must survive the append"
         assert "### session s2" in text
 
-    def test_the_store_asserts_that_it_has_no_production_caller_yet(self):
-        """A dead guard is worse than an absent one, so the state is PINNED.
+    def test_the_store_names_its_production_caller(self):
+        from harness.agent_kernel.feature_session import run_feature_session
 
-        When T1 or T4 wires the call site, this test fails and the reader is told
-        to update ``REACHABILITY`` and record the wiring in ``INTERFACES.md``.
-        """
-        assert FL.REACHABILITY["production_call_sites"] == 0
-        source = Path(FL.__file__).read_text(encoding="utf-8")
-        assert "dead guard" in FL.REACHABILITY["why"]
-        assert "feature_ledger_store" not in source or "REACHABILITY" in source
+        assert FL.REACHABILITY["production_call_sites"] == 1
+        assert FL.REACHABILITY["reachable_today_via"] == (
+            run_feature_session.__module__ + "." + run_feature_session.__name__
+        )
 
     def test_the_state_json_six_key_prefix_order_is_untouched_by_this_round(self):
         """The ledger store must not disturb Boundary 4's stable contract.

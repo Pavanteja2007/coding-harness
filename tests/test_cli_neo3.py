@@ -11,6 +11,7 @@ this file owns the interactive-session presentation + intent surface.
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -22,22 +23,15 @@ from cli import ui
 # ---------------------------------------------------------------------------
 
 
-class TestOxbloodTheme:
-    def test_accent_roles_use_oxblood_ramp(self):
-        """The brand accent is the crimson ramp (re-themed 2026-09-22 from
-        oxblood to crimson-on-black): accent #E8114A (~4.6:1 on #000000,
-        measured — #DC143C in the same hue is ~4.2:1, below the 4.5:1
-        bar, so brightness was adjusted, not hue). Active/in-progress
-        states (neo.running) use the same logo crimson — active =
-        accent, per the doc, never orange. The rose glow (accent-glow
-        token) is reserved, not the running color."""
-        accent = ui.NEO_THEME.styles.get("neo.accent")
-        running = ui.NEO_THEME.styles.get("neo.running")
-        assert accent.color.get_truecolor().hex.lower() == "#e8114a"
-        assert running.color.get_truecolor().hex.lower() == "#e8114a"
-        # the rose glow (accent-glow token) is reserved, not the running color
-        glow = ui.NEO_THEME.styles.get("neo.glow")
-        assert glow.color.get_truecolor().hex.lower() == "#ff7a93"
+class TestNeoTheme:
+    def test_focus_and_activity_use_contrasting_accents(self):
+        """Activity shares the brand accent while streaming has its own tint."""
+        accent = ui.NEO_THEME.styles["neo.accent"]
+        running = ui.NEO_THEME.styles["neo.running"]
+        glow = ui.NEO_THEME.styles["neo.glow"]
+        assert accent.color.get_truecolor().hex.lower() == "#f3ce8a"
+        assert running.color == accent.color
+        assert glow.color.get_truecolor().hex.lower() == "#c6b0ff"
 
     def test_wordmark_reads_as_NEO(self):
         """The wordmark: 6 rows, uniform 26-column span, letterforms
@@ -260,10 +254,12 @@ class TestIntentGate:
         monkeypatch.setattr("builtins.input", fake_input)
         monkeypatch.chdir(tmp_path)  # session CWD: never scaffold the real tree
         monkeypatch.setenv("NEO_PROJECT_DIR", str(tmp_path / ".neo"))
+        monkeypatch.setenv("NEO_CONFIG", str(tmp_path / "settings.toml"))
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         rc = interactive.run_interactive(log_root=tmp_path)
         assert rc == 0
         out = capsys.readouterr().out
-        assert "fix that bug" in out or "describe what's wrong" in out
+        assert "what are we working on?" in out
         assert "task fix-" not in out  # nothing launched
 
     def test_session_loop_launches_real_bug_sentence(self, tmp_path, monkeypatch):
@@ -292,6 +288,8 @@ class TestIntentGate:
         monkeypatch.setattr("builtins.input", fake_input)
         monkeypatch.chdir(tmp_path)  # session CWD: never scaffold the real tree
         monkeypatch.setenv("NEO_PROJECT_DIR", str(tmp_path / ".neo"))
+        monkeypatch.setenv("NEO_CONFIG", str(tmp_path / "settings.toml"))
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
         rc = interactive.run_interactive(log_root=tmp_path)
         assert rc == 0
         assert captured["issue"].startswith("mean() in mathutil.py")

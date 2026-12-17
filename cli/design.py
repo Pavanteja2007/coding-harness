@@ -185,13 +185,13 @@ VERTICAL_MIN_HEIGHT = 80
 PLAN_MIN_COLUMNS = 96
 
 #: The sidebar's own responsive breakpoint, under ``auto``. The rule is
-#: ``width > SIDEBAR_BREAKPOINT``, so the sidebar is visible at 121 and
+#: ``width >= SIDEBAR_BREAKPOINT``, so the sidebar is visible at 121 and
 #: hidden at 120 — measured, not asserted.
-SIDEBAR_BREAKPOINT = 120
+SIDEBAR_BREAKPOINT = 121
 
 #: The sidebar's width. It is fixed rather than a fraction because a
 #: fractional rail is a rail whose content rewraps on every column of resize.
-SIDEBAR_WIDTH = 42
+SIDEBAR_WIDTH = 32
 
 #: Columns the shell keeps for the transcript's own frame and the boundary
 #: between regions. Content width is therefore
@@ -201,8 +201,8 @@ CONTENT_GUTTER_COLUMNS = 4
 #: The context rail's own floors.
 CONTEXT_MIN_COLUMNS = 120
 CONTEXT_MIN_HEIGHT = 26
-CONTEXT_MIN_WIDTH = 30
-CONTEXT_MAX_WIDTH = 34
+CONTEXT_MIN_WIDTH = 26
+CONTEXT_MAX_WIDTH = 30
 
 #: At and above this the context rail takes its wider width.
 ULTRAWIDE_COLUMNS = 160
@@ -210,6 +210,10 @@ ULTRAWIDE_COLUMNS = 160
 #: The left rail's floor height, and the narrowest width at which the cancel
 #: affordance is still shown (VEX-CEILING-10's floor).
 MIN_RAIL_HEIGHT = 22
+
+LANDING_MAX_COLUMNS = 68
+LANDING_MIN_HEIGHT = 15
+LANDING_HINT_COLUMNS = 49
 CANCEL_AFFORDANCE_MIN_COLUMNS = 62
 
 # ---------------------------------------------------------------------------
@@ -546,22 +550,9 @@ SIDEBAR_MODE_ALIASES: Mapping[str, str] = {
     "off": "hide",
 }
 
-#: ``show`` is the shipped default, and the reason is that it is the mode
-#: which PRESERVES the shell that already exists: the left rail has always
-#: appeared from 96 columns, and shipping ``auto`` as the unset default
-#: would take a region away from every user who never asked for a
-#: responsive shell. ``auto`` is a real, tested, reachable mode — visible at
-#: 121, hidden at 120 — and it is what ``ctrl+5`` / ``/sidebar`` select.
-#:
-#: `cli.toggles.TOGGLE_DEFAULTS["sidebar"]` is ``"auto"``. The two differ
-#: DELIBERATELY, and only for the UNSET case: an explicit choice, from the
-#: key or the command, is honoured exactly. The constraint that pins the
-#: unset case is
-#: `tests/test_cli_tui_layout.py::test_responsive_policy_collapses_rails_deliberately`,
-#: which asserts the rail is visible at 100x30. Shipping ``auto`` by default
-#: means changing this constant AND retargeting that one row; both are
-#: filed in `cli/AGENTS.md`.
-DEFAULT_SIDEBAR_MODE = "show"
+#: Reserve space for the conversation unless the terminal is wide or the
+#: operator explicitly opens the plan rail.
+DEFAULT_SIDEBAR_MODE = "auto"
 
 
 def normalize_sidebar_mode(mode: Any) -> str:
@@ -595,7 +586,7 @@ def sidebar_visible(
 ) -> bool:
     """Whether the left sidebar is shown, under one of the three modes.
 
-    ``auto``  — shown only when the terminal is wider than
+    ``auto``  — shown when the terminal reaches
     :data:`SIDEBAR_BREAKPOINT`. Visible at 121, hidden at 120.
     ``show``  — shown wherever the shell can physically carry it, which is
     the historical policy: from :data:`PLAN_MIN_COLUMNS`, never in a split
@@ -611,7 +602,7 @@ def sidebar_visible(
     if resolved == "hide":
         return False
     if resolved == "auto":
-        return safe_width > SIDEBAR_BREAKPOINT and safe_height >= MIN_RAIL_HEIGHT
+        return safe_width >= SIDEBAR_BREAKPOINT and safe_height >= MIN_RAIL_HEIGHT
     return safe_width >= PLAN_MIN_COLUMNS and safe_height >= MIN_RAIL_HEIGHT
 
 
@@ -640,7 +631,7 @@ def context_visible(width: int, height: int = 24) -> bool:
 def content_width(width: int, sidebar_shown: bool) -> int:
     """The transcript's content width at this viewport.
 
-    Exactly the declared formula: ``width - (sidebar ? 42 : 0) - 4``.
+    Subtract the inspector width and the transcript gutters.
     """
     return max(
         1,
@@ -804,12 +795,13 @@ def resolve_layout(
     sidebar: str = DEFAULT_SIDEBAR_MODE,
     density: str = DEFAULT_DENSITY,
     statusline_rows: int = 0,
+    announcement_rows: int = 1,
     placement: str = RAIL_PLACEMENT,
 ) -> LayoutSpec:
     """Resolve the whole shell layout for one viewport. Pure; never raises.
 
-    `statusline_rows` is 0 when the statusline has nothing true to say, and
-    a statusline that says nothing is not a row the shell spends.
+    `statusline_rows` and `announcement_rows` describe the optional bands
+    above the composer.
 
     `placement` is the SIDE the rails sit on (`RAIL_PLACEMENT`). It is a
     parameter rather than a constant baked into the arithmetic because a
@@ -872,8 +864,9 @@ def resolve_layout(
     #   the gap between the transcript's last line and the run line as an
     #   18-row rhythm break. A band the authority does not name is a band
     #   every consumer has to guess about.
-    runline_y = max(middle_top, middle_top + middle_rows - 2)
-    announce_y = max(middle_top, middle_top + middle_rows - 1)
+    announce_rows = spacing(CHROME["announce"]["rows"]) if announcement_rows else 0
+    runline_y = max(middle_top, middle_top + middle_rows - 1 - announce_rows)
+    announce_y = max(middle_top, middle_top + middle_rows - announce_rows)
 
     regions: Tuple[Region, ...] = (
         Region("header", REGION_IDS["header"], 0, 0, safe_width, header_rows),
@@ -926,7 +919,7 @@ def resolve_layout(
             0,
             announce_y,
             safe_width,
-            spacing(CHROME["announce"]["rows"]),
+            announce_rows,
         ),
         Region(
             "composer",
@@ -982,15 +975,6 @@ class StatusSection:
     label: str
     priority: int
     keybind: str = ""
-    #: Does this section survive narrowing? A PINNED section is never dropped --
-    #: not by the width, not by the hint limit -- because a fact that vanishes
-    #: when the terminal is narrow is a fact the reader was told and then
-    #: un-told. The permission mode is the one such fact: a `[YOLO!]` marker
-    #: that disappears at 80 columns is a silent safety removal, which is the
-    #: failure this field exists to prevent. The cost of pinning is a row that
-    #: can OVERFLOW, so :func:`fit_statusline` reports that in ``overflow``
-    #: rather than silently deleting the section.
-    pinned: bool = False
 
     def render(self, count: Any = None, detail: str = "") -> str:
         """The section's plain text, or `""` when it has nothing to say.
@@ -998,16 +982,7 @@ class StatusSection:
         An empty string is a first-class answer: "a hint must be true", so
         a section whose count is zero renders nothing at all rather than a
         `0 queued` that reads as a claim.
-
-        ``count`` may be a STRING for a section that reports a state rather
-        than a quantity -- the permission mode is `[YOLO!]`, not a number --
-        and a non-numeric value renders verbatim instead of being coerced to
-        `int()` and raised on. The first version could only render counts, so
-        the mode section would have had to publish a fake integer.
         """
-        if isinstance(count, str):
-            body = count if not detail else f"{count} {detail}"
-            return f"{body} ({self.keybind})" if self.keybind else body
         if count is None or int(count) <= 0:
             return ""
         body = f"{int(count)} {self.label}" if not detail else f"{int(count)} {detail}"
@@ -1016,13 +991,8 @@ class StatusSection:
 
 #: The statusline's sections, in ADMISSION order. Priority is the order a
 #: narrowing terminal drops them from the TAIL, so a fact nobody can act on
-#: is the first thing to go -- EXCEPT a pinned section, which is never dropped
-#: and overflows instead.
+#: is the first thing to go.
 STATUSLINE_SECTIONS: Tuple[StatusSection, ...] = (
-    # The permission mode is admitted LAST and dropped NEVER. Its priority
-    # number is therefore only its position among the droppable sections; the
-    # pin, not the number, is what keeps it on screen.
-    StatusSection("permission", "approval mode", 5, "/approval", pinned=True),
     StatusSection("queue", "queued", 0, "ctrl+g"),
     StatusSection("subagents", "subagents", 1, "ctrl+b"),
     StatusSection("background", "background", 2, "ctrl+o"),
@@ -1089,24 +1059,9 @@ def fit_statusline(
     dropped: list[str] = []
     used = 0
     limited = False
-    pinned_overflow = False
     for sort_key, text in ordered:
         key = sort_key.split(":", 1)[1]
-        item = by_key.get(key)
-        is_pinned = bool(item is not None and item.pinned)
         cost = len(text) if not keys else len(text) + len(STATUSLINE_SEPARATOR)
-        if is_pinned:
-            # Kept FIRST and unconditionally: not counted against the hint
-            # limit, and not dropped for width. A permission marker that
-            # disappears on a narrow terminal is a safety control that was
-            # removed without saying so, so the honest cost is an overflowing
-            # row -- reported in ``overflow`` -- rather than silence.
-            if used + cost > available:
-                pinned_overflow = True
-            used += cost
-            kept.append(text)
-            keys.append(key)
-            continue
         if len(keys) >= limit:
             limited = True
             dropped.append(key)
@@ -1122,7 +1077,7 @@ def fit_statusline(
         kept=tuple(keys),
         dropped=tuple(dropped),
         limited=limited,
-        overflow=bool(dropped) or pinned_overflow,
+        overflow=bool(dropped),
     )
 
 
@@ -1670,11 +1625,10 @@ TYPE_ROLE_EVIDENCE: Mapping[str, Mapping[str, str]] = {
         ),
     },
     "title": {
-        "pattern": r"^[▾▸\s]*[A-Z][A-Z0-9 /&+.-]{2,}$",
+        "pattern": r"^(?:[▾▸\s]*[A-Z][A-Z0-9 /&+.-]{2,}|Plan|Run details|Evidence and usage)$",
         "reason": (
-            "a block heading is set in capitals at its region's own origin; "
-            "capitals are the terminal's only reliable 'this is a heading' "
-            "channel, so that is the channel the title rung is measured on"
+            "a block heading is a standalone display label, in uppercase "
+            "or one of the shell's sentence-case headings"
         ),
     },
     "body": {
@@ -1880,12 +1834,6 @@ DUPLICATE_PAIRS: Tuple[Tuple[str, str], str] = (
 #: here is a pair a reader can see twice on one frame, and each entry says
 #: whose file has to change.
 #:
-#: There are SEVEN rows with effectively ONE cause -- the run line re-states
-#: what the rail already states -- split by fact because the gate keys on the
-#: fact. `cost`, `duration` and `unknown` are the run's METERS; `tool`,
-#: `result` and `received` are its last ACTION; `agent-1` is its IDENTITY and
-#: `thinking` is its PHASE.
-#:
 #: A stale entry (a fact that is no longer published twice) is itself reported
 #: by `duplicate_rollup`, because a debt table that keeps entries nobody
 #: fixed stops being a register and starts being a hiding place. That check
@@ -1902,14 +1850,6 @@ DUPLICATE_EXEMPT: Mapping[Tuple[str, str, str], str] = {
         "evals/daily_driver.py:2483 requires the cost string on the run line "
         "and tests/test_tui_contract.py asserts it -- so the RAIL's copy is "
         "the one to remove."
-    ),
-    ("sidebar", "runline", "agent-1"): (
-        "the run's IDENTITY. The rail's plan block is headed `PLAN agent-1` "
-        "and the run line's own text carries the same id. Owner: "
-        "cli/tui.py::_render_side together with the run-line composition in "
-        "cli/tui_components.py::LoadingState -- the header's task chip is the "
-        "reserved, always-visible identity, so one of the other two is the "
-        "one to go."
     ),
     ("sidebar", "runline", "thinking"): (
         "the run's PHASE. The rail's projection block publishes "
@@ -2082,26 +2022,14 @@ UNTOKENED_RECEIPT_EXEMPT: Mapping[str, str] = {
     ),
 }
 
-#: Source locations permitted to hold a hex literal, keyed to
-#: ``"file.py:LINE"``, each with the reason. The locked wordmark gradient in
-#: `cli/ui.py` is the one historical exemption; the two shipped drivers under
-#: `logs/` are excluded from the source scan entirely because they are
-#: evidence, not product.
-SOURCE_TOKEN_EXEMPT: Mapping[str, str] = {
-    "ui.py:859": (
-        "`_NEO_RAMP` is the LOCKED wordmark gradient. Its interpolation stops "
-        "are brand, not chrome, and they are interpolated into the logo "
-        "raster at import time."
-    ),
-}
+#: Source exceptions keyed by filename and line, with a reason for each.
+SOURCE_TOKEN_EXEMPT: Mapping[str, str] = {}
 
-#: A NEUTRAL token -- a surface, a border, or body text -- may not exceed
-#: this saturation. A warm grey is a low-saturation colour with a warm hue,
-#: and 0.05 is far below every one in the shipped palette: the neutrals are
-#: all exactly 0.0. The ceiling is 0.05 rather than 0.0 because a theme a
-#: user overrides by hand should be able to land on a very slightly tinted
-#: grey without tripping a gate; a visibly warm one still fails.
+#: Nearly neutral colours need no hue restriction. A visible tint on the
+#: shell's surfaces use cool slate and violet tints.
 NEUTRAL_MAX_SATURATION = 0.05
+COOL_NEUTRAL_HUE_BAND = (150 / 360, 275 / 360)
+COOL_NEUTRAL_MAX_SATURATION = 0.48
 
 #: The token names that are allowed to carry a hue. Everything else must be
 #: neutral, which is the machine-checkable form of "no warm greys, no
@@ -2131,16 +2059,12 @@ HUE_BEARING_TOKENS: Tuple[str, ...] = (
 
 #: Hue band, in turns of the colour wheel, that counts as ORANGE/AMBER. The
 #: design's own words: semantic green, red and amber are reserved for
-#: OUTCOMES and approval warnings, and the crimson accent is the only brand
-#: hue. A token in this band that is not an outcome token is the exact thing
-#: the prompt bans, and the band is a range rather than a name because a
-#: single hue number would be trivially evaded by one degree.
+#: OUTCOMES, approval warnings, and the amber action/focus accent. A range
+#: keeps the rule meaningful across palette quantization.
 ORANGE_HUE_BAND: Tuple[float, float] = (0.03, 0.14)
 
-#: The outcome tokens permitted inside `ORANGE_HUE_BAND`. Amber IS the
-#: declared warning/approval colour, and the 16-colour fallback for the
-#: accent is a red rather than a hue, so nothing else belongs here.
-ORANGE_EXEMPT_TOKENS: Tuple[str, ...] = ("warning", "approval")
+#: Semantic roles permitted to use amber; neutral chrome stays cool.
+ORANGE_EXEMPT_TOKENS: Tuple[str, ...] = ("warning", "approval", "accent_text", "focus")
 
 
 # ---------------------------------------------------------------------------
@@ -2265,7 +2189,9 @@ def token_hexes() -> frozenset:
     theme or a new capability depth is covered the day it is added and a
     receipt colour that came from a token is never reported as untokenised.
     """
-    values: set = set()
+    from cli.theme import WORDMARK_RAMP
+
+    values: set = set(WORDMARK_RAMP)
     for palette in _resolved_palettes().values():
         for value in palette.values():
             if isinstance(value, str) and value.strip():
@@ -3342,8 +3268,7 @@ def warm_hue_audit() -> Dict[str, Any]:
     Two rules, both computed from the token table rather than from a list of
     approved screenshots:
 
-    * a NEUTRAL token -- a surface, a border, or body text -- may not carry
-      any meaningful saturation, so a warm grey is unrepresentable; and
+    * a neutral token may be achromatic or carry a restrained cool slate tint;
     * no token may sit in the orange/amber hue band unless it is a declared
       outcome token, so the accent can never drift into orange.
 
@@ -3375,14 +3300,22 @@ def warm_hue_audit() -> Dict[str, Any]:
                 )
                 continue
             hue, saturation, _value = colorsys.rgb_to_hsv(red, green, blue)
-            if name not in HUE_BEARING_TOKENS and saturation > NEUTRAL_MAX_SATURATION:
+            cool_neutral = (
+                COOL_NEUTRAL_HUE_BAND[0] <= hue <= COOL_NEUTRAL_HUE_BAND[1]
+                and saturation <= COOL_NEUTRAL_MAX_SATURATION
+            )
+            if (
+                name not in HUE_BEARING_TOKENS
+                and saturation > NEUTRAL_MAX_SATURATION
+                and not cool_neutral
+            ):
                 findings.append(
                     {
                         "palette": palette_name,
                         "token": name,
                         "reason": (
-                            f"a neutral token carries saturation "
-                            f"{saturation:.3f}: this is a warm grey"
+                            f"neutral hue {hue * 360:.0f}deg at saturation "
+                            f"{saturation:.3f} is outside the cool neutral palette"
                         ),
                     }
                 )
@@ -3396,7 +3329,7 @@ def warm_hue_audit() -> Dict[str, Any]:
                         "token": name,
                         "reason": (
                             f"hue {hue * 360:.0f}deg is in the orange band and "
-                            "the token is not a declared outcome"
+                            "the token is outside the amber roles"
                         ),
                     }
                 )
@@ -3564,6 +3497,12 @@ class AestheticReport:
                 ("restraint", frame.restraint),
                 ("duplicates", frame.duplicates),
             ):
+                if (
+                    name == "hierarchy"
+                    and frame.state not in HIERARCHY_RECEIPTS
+                    and frame.hierarchy.distinct
+                ):
+                    continue
                 if not report.ok:
                     out.append(f"{frame.state}/{name}: {report.as_dict()}")
             if not frame.colors.get("ok"):

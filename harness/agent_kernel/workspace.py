@@ -10,6 +10,8 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
 
+from shared.platform import adapt_exact_edit
+
 _IGNORED_PARTS = {
     ".git",
     ".hg",
@@ -149,12 +151,13 @@ class WorkspaceJournal:
         norm = self.relative_path(relative)
         if self.is_protected(norm):
             raise PermissionError(f"protected path: {norm}")
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = path.read_bytes().decode("utf-8", errors="replace")
+        old_string, new_string = adapt_exact_edit(text, old_string, str(new_string))
         if old_string not in text:
             raise ValueError("old_string not found verbatim")
         self._remember(norm, path)
         updated = text.replace(old_string, str(new_string), 1)
-        path.write_text(updated, encoding="utf-8")
+        path.write_bytes(updated.encode("utf-8"))
         self._recorded[norm] = hashlib.sha256(updated.encode("utf-8")).hexdigest()
         return norm
 

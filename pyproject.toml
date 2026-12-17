@@ -145,6 +145,9 @@ cli = [
 recipes = [
     "builtin/*.yaml",
 ]
+shared = [
+    "policy_data/*.json",
+]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["**/__pycache__/*", "**/*.py[cod]"]

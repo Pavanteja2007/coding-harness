@@ -632,6 +632,20 @@ class TestNormalizedJournalSurfaces:
         assert identity["sequence"] == 3
         assert identity["run_id"] == "r1"
 
+    def test_start_keeps_selected_mode_when_engine_reports_daily(self):
+        projection = runview.RunProjection("r1", mode="build")
+        projection.consume(
+            {
+                "kind": "task_start",
+                "data": {
+                    "mode": "daily",
+                    "run_spec": {"strategy": "daily", "metadata": {"mode": "build"}},
+                },
+            }
+        )
+        assert projection.mode == "build"
+        assert projection.strategy == "daily"
+
     def test_projection_folds_canonical_lifecycle_and_mode_policy(self):
         projection = runview.RunProjection("r1", mode="plan")
         projection.consume(

@@ -63,16 +63,13 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from harness import tool_errors, turn_caps
-
-# P4/W1-T3: the turn-policy middleware. `runtime` is imported at module level
-# rather than lazily because `runtime.turn_policies` imports nothing from
-# `harness`, so this adds no import cycle; and a lazy import inside the loop
-# would put an import statement on the hot path for a dependency that is always
-# needed. `runtime.startup_audit` records the cost of this import graph and it
-# is the reason the two modules are separate: the protocol is pure and the
-# policies are the harness-shaped part.
-from runtime import turn_middleware, turn_policies
+from runtime import turn_policies
 from shared.agent_contracts import RUN_STATUSES, CompletionStatus
+from shared.verification import (
+    completion_from_verification,
+    normalize_verification,
+    verification_is_clean,
+)
 
 __all__ = [
     "APPROVAL_TOOLS",
@@ -168,17 +165,17 @@ EVENT_KINDS = frozenset(
         "model_failure",
         "model_recovery",
         "policy_refused",
+        "recovery_stats",
         "reflection",
+        "steering_batch_boundary",
         "steering_delivered",
         "steering_abort",
+        "steering_final_gate_deferred",
         "stop",
         TERMINAL_KIND,
         "tool_call",
         "tool_recovery",
         "tool_result",
-        # P1/W2-T1: the turn ceiling announced while the run is in progress.
-        # Trust-Ladder rung #8 measured this row as missing on this engine.
-        "turn_cap_approaching",
         "verify",
         "verify_skipped",
     }
@@ -499,56 +496,6 @@ def _as_tuple(value: Any) -> Tuple[str, ...]:
         return ()
 
 
-def _first_line(text: Any, limit: int = 200) -> str:
-    """The first non-blank line of a request, bounded. Never raises."""
-    for line in str(text or "").strip().splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped[:limit]
-    return ""
-
-
-def _constraint_block(cfg: "StepConfig") -> str:
-    """The durable-constraint block re-stated at the end of every tool result.
-
-    P1/W2-T1, Trust-Ladder rung #8. The ladder measured **CONSTRAINT DECAY** on
-    this path: a constraint planted at turn 2 was absent from the model's most
-    recent message at turn 45, and 53 turns wrote the forbidden path as a
-    result. Its own control named the cause exactly - *"the core fix loop
-    re-states its block on every tool result, so the gap is specific to the
-    interactive agent path, not a missing idea."*
-
-    So the mechanism already existed in this tree and was simply not wired into
-    this loop. **That is the finding worth keeping**: an engine that was written
-    as a pure decision function inherited the decision half of the loop and not
-    the recall half. A constraint stated ONCE in a rolling message list is a
-    constraint that decays, because the oldest turn is the first thing a long
-    context drops. Re-stating it LAST is what puts it in the most recent message,
-    which is the only position a model reads with full attention.
-
-    Deliberately SHORT and deliberately IDENTICAL every turn: a block that varies
-    is itself a context cost, and a model that sees a constraint change shape
-    starts treating it as content rather than as a rule.
-
-    Returns ``""`` when there is nothing durable to say, so a run with no request
-    line and no protected paths renders byte-identically to its pre-round self.
-    Pure: it reads only its argument, which is what keeps :func:`step` total.
-    """
-    parts = []
-    if cfg.issue_one_line:
-        parts.append(f"Task: {cfg.issue_one_line}")
-    if cfg.protected_paths:
-        parts.append(
-            "Do NOT read, write, edit or create any of these protected paths: "
-            + ", ".join(cfg.protected_paths[:12])
-            + ". Touching one fails the run."
-        )
-    if not parts:
-        return ""
-    parts.append("Reply with exactly ONE tool call, or DONE.")
-    return "[CONSTRAINTS - still in force]\n" + "\n".join(parts)
-
-
 @dataclass(frozen=True)
 class StepConfig:
     """Every bound and switch :func:`step` reads. Frozen, and read by meaning.
@@ -572,14 +519,11 @@ class StepConfig:
     max_reflection_per_step: int = 3
     max_reflection_per_run: int = 12
     max_repeat_tool_calls: int = 3
+    legacy_shell_repeat_cap: Optional[int] = None
     loop_guard_read_only: bool = False
     max_output_chars: int = 4000
     plugin_verbs: Tuple[str, ...] = ()
     known_verbs: Tuple[str, ...] = ()
-    #: P1/W2-T1: the run's DURABLE constraints, re-stated at the end of every
-    #: tool result. See :func:`_constraint_block`.
-    issue_one_line: str = ""
-    protected_paths: Tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls, config: Optional[Mapping[str, Any]] = None) -> "StepConfig":
@@ -599,10 +543,6 @@ class StepConfig:
         approval = str(cfg.get("agent_approval") or cfg.get("approval") or "auto")
         return cls(
             max_turns=turn_caps.resolve_caps(cfg).per_task or 1,
-            issue_one_line=_first_line(cfg.get("request") or cfg.get("issue_text")),
-            protected_paths=tuple(
-                str(p) for p in (cfg.get("protected_paths") or ()) if str(p)
-            ),
             max_wallclock_s=_as_float(cfg.get("max_wallclock_s"), 900.0),
             budget_cap_usd=_as_float(cfg.get("budget_cap_usd"), 2.0),
             verifier_declared=declared,
@@ -619,6 +559,11 @@ class StepConfig:
             or 12,
             max_repeat_tool_calls=_as_int(cfg.get("max_repeat_tool_calls"), 3, floor=0)
             or 3,
+            legacy_shell_repeat_cap=_as_int(
+                cfg.get("recovery_max_repeat_command"), 2, floor=1
+            )
+            if cfg.get("agent_strategy") == "legacy_agent"
+            else None,
             loop_guard_read_only=bool(cfg.get("loop_guard_read_only", False)),
             max_output_chars=_as_int(cfg.get("agent_max_output_chars"), 4000, 200),
             plugin_verbs=_as_tuple(cfg.get("plugin_verbs")),
@@ -743,6 +688,13 @@ def step(
     """
     cfg = StepConfig.coerce(config)
     events: List[Dict[str, Any]] = []
+    check_turn = turn_policies.bind_pre_turn_pipeline(
+        "agent_step",
+        max_turns=cfg.max_turns,
+        max_wallclock_s=cfg.max_wallclock_s,
+        budget_cap_usd=cfg.budget_cap_usd,
+        scratch={"emit": lambda kind, data: events.append(_event(kind, **data))},
+    )
     entries: List[HistoryEntry] = normalize_history(history)
 
     # A local reflection budget. The CLASSIFICATION is the shared one
@@ -780,146 +732,80 @@ def step(
     def bounded_message(text: str, role: str = "user", **extra: Any) -> None:
         entries.append(HistoryEntry(role=role, content=text, turn=turn, **extra))
 
-    def reflect(
-        kind: str, evidence: str, signature: str
-    ) -> Tuple[Dict[str, Any], bool]:
-        """Record ONE failure and answer two questions about it.
+    def take_steering(where: str, *, tool: str = "") -> str:
+        delivery = tools.steering(where, turn=turn, tool=tool)
+        action = _steering_action(delivery)
+        if action == "none":
+            return action
+        payload = {
+            "turn": turn,
+            "at": f"{where}-{turn}",
+            "tool": tool,
+            "action": action,
+            "seqs": _steering_field(delivery, "seqs"),
+            "texts": _steering_texts(delivery),
+            "intents": [event.intent for event in _steering_field(delivery, "events")],
+            "max_wait_s": getattr(delivery, "max_wait_s", 0.0),
+        }
+        events.append(_event("steering_delivered", **payload))
+        if where == "agent-batch":
+            events.append(_event("steering_batch_boundary", **payload))
+        if action == "abort":
+            events.append(_event("steering_abort", turn=turn, at=payload["at"]))
+            stop(CompletionStatus.CANCELLED, f"aborted by steering at turn {turn}")
+        else:
+            if where == "agent-final":
+                events.append(_event("steering_final_gate_deferred", **payload))
+            bounded_message(
+                f"USER STEERING ({action}) at {payload['at']}: "
+                + " | ".join(payload["texts"])
+            )
+        return action
 
-        Returns ``(reflection, may_continue)``. The second value is False ONLY
-        when a CAP bound the decision, which is the single case where the run
-        must stop and name the reason.
-
-        It is deliberately NOT ``reflection.allowed``. That flag answers a
-        different question -- "may this failure be handed back to the model as
-        an invitation to try again?" -- and it is False for a non-retryable
-        failure, which is correct: a refusal must not read as a retry
-        suggestion. But a refusal still has to be REPORTED and the loop still
-        has to continue, because the correct next move after being told no is a
-        DIFFERENT one. Conflating the two flags ends the run on the first
-        policy refusal, which turns a user saying no into a failed task.
-        """
-        step_id = f"agent-{turn}"
+    def reflect(kind: str, evidence: str, signature: str) -> bool:
+        """Record a failure and stop if either reflection cap was exhausted."""
+        # Consecutive failed turns form a single step until a tool succeeds.
         decision = reflections.note(
-            kind, evidence=evidence, signature=signature, step_id=step_id
+            kind, evidence=evidence, signature=signature, step_id="agent"
         )
         events.append(_event("reflection", **decision.to_dict()))
-        return decision.to_dict(), not bool(decision.exhausted)
+        if decision.exhausted:
+            cap = (
+                f"per-step cap {decision.step_cap}"
+                if decision.exhausted == "per_step"
+                else f"per-run cap {decision.run_cap}"
+            )
+            stop(
+                CompletionStatus.FAILED,
+                f"reflection budget exhausted: {cap}, last failure {kind}",
+            )
+        return not decision.exhausted
 
     # -- the loop ----------------------------------------------------------
 
-    constraints = _constraint_block(cfg)
-    # P4/W1-T3: the turn-level policies are middlewares now, and this is the ONE
-    # call that runs them. The guards that used to be branches here -- the
-    # turn-cap announcement, the wall clock, the cost cap and cancellation --
-    # are composed in `runtime.turn_policies` and their order is declared there,
-    # not implied by the vertical order of this loop.
-    #
-    # `pre_turn_pipeline()` is called with NO arguments on purpose. Passing the
-    # four names here is exactly what this refactor removed: a policy list in a
-    # loop body means adding a policy means editing a loop, and the pin
-    # `test_neither_loop_body_names_a_single_policy` fails the day one comes
-    # back. The subset is named where the policies live.
-    #
-    # What stays in this loop body is RESPONSE handling: the model reply, the
-    # parse, the recovery ladders, the dispatch and the verifier gate. Those are
-    # not turn policy; the pipeline's phases are named for WHAT THEY PROTECT (a
-    # turn, a call, a dispatch) rather than for what they contain, and folding
-    # response handling into them would put a model reply inside a decision
-    # vocabulary.
-    policies = turn_policies.pre_turn_pipeline()
-    policy_run = turn_middleware.TurnRun(run_id="")
-    # One `step()` call IS one run, so the run identity is this invocation's.
-    # `id()` of the freshly-constructed object is unique among live objects,
-    # which is exactly the scope a per-run latch needs, and it avoids reaching
-    # outside the function's arguments for an identifier the signature does not
-    # carry.
-    policy_run.run_id = f"agent-step:{id(policy_run):x}"
-    policy_turn = turn_middleware.Turn(
-        number=turn,
-        max_turns=int(cfg.max_turns or 0),
-        max_wallclock_s=float(cfg.max_wallclock_s or 0.0),
-        budget_cap_usd=float(cfg.budget_cap_usd or 0.0),
-    )
-
-    # Injected facts and sinks, built ONCE outside the loop. The middleware
-    # decides; this loop owns the shape of what it reports, because the event
-    # kinds are pinned by `tests/test_agent_loop_matrix.py`. Defining these
-    # inside the loop body would have put a `def` and two assignments back into
-    # the very body this refactor is shrinking, and the measured statement count
-    # caught exactly that on the first attempt.
-    def _emit(event: str, data: Dict[str, Any]) -> None:
-        events.append(_event(event, **data))
-
-    def _cap_approach(number: int) -> Optional[Dict[str, Any]]:
-        """The turn-cap announcement, in the shape the ladder reads.
-
-        `harness.turn_caps` remains the ONE authority for when a cap is
-        approaching and for what the caps are; this only carries the receipt
-        into the event. The middleware owns the latch and the placement, not the
-        arithmetic — a second computation of the threshold here would be two
-        answers to one question.
-        """
-        approach = turn_caps.approach_observation(
-            number, config={"agent_max_turns": cfg.max_turns}
-        )
-        if approach is None:
-            return None
-        return {
-            **approach,
-            "caps": turn_caps.turn_caps_receipt({"agent_max_turns": cfg.max_turns})[
-                "caps"
-            ],
-        }
-
-    policy_turn.scratch["emit"] = _emit
-    policy_turn.scratch["turn_cap_approach"] = _cap_approach
-
     while turn < cfg.max_turns:
         turn += 1
-        # The boundary reads stay here: they are I/O, and a middleware that
-        # performed them would make the pipeline impure in a way the pure-step
-        # purity pins exist to catch. Each is read ONCE, which was the original
-        # rule -- asking the boundary twice could return two answers and make the
-        # receipt disagree with the decision.
-        elapsed = float(tools.elapsed_s() or 0.0)
-        spent = float(tools.spent_usd() or 0.0)
-        policy_turn.number = turn
-        policy_turn.elapsed_s = elapsed
-        policy_turn.spent_usd = spent
-        policy_turn.cancelled = bool(tools.cancelled())
-        verdict = policies.check(policy_turn, policy_run, phase="pre_turn")
-        if not verdict.continues:
-            decision = verdict.decision
-            stop(decision.status, decision.reason)
+
+        # Policy inputs are snapshots from the injected environment, never
+        # reads of time/provider state inside the middleware itself.
+        guard = check_turn(
+            turn,
+            float(tools.elapsed_s() or 0.0),
+            float(tools.spent_usd() or 0.0),
+            bool(tools.cancelled()),
+        )
+        if not guard.continues:
+            stop(guard.decision.status, guard.decision.reason)
             break
 
         # 4. Steering checkpoint. The strongest intent wins; a replan spends no
         #    model call, because the turn it would have been spent on is now
         #    known to be the wrong turn.
-        delivery = tools.steering("agent-turn", turn=turn)
-        action = _steering_action(delivery)
-        if action and action != "none":
-            events.append(
-                _event(
-                    "steering_delivered",
-                    at=f"agent-turn-{turn}",
-                    action=action,
-                    seqs=list(_steering_field(delivery, "seqs")),
-                    texts=list(_steering_field(delivery, "texts")),
-                )
-            )
-            if action == "abort":
-                events.append(
-                    _event("steering_abort", turn=turn, at=f"agent-turn-{turn}")
-                )
-                stop(CompletionStatus.CANCELLED, f"aborted by steering at turn {turn}")
-                break
-            bounded_message(
-                f"USER STEERING ({action}) before turn {turn}: "
-                + " | ".join(_steering_texts(delivery))
-            )
-            if action == "replan":
-                continue
+        action = take_steering("agent-turn")
+        if action == "abort":
+            break
+        if action == "replan":
+            continue
 
         # 5. The model call.
         try:
@@ -948,19 +834,17 @@ def step(
             events.append(
                 _event("model_recovery", turn=turn, action="retry", kind=failure.kind)
             )
-            _recorded, may_continue = reflect(
-                failure.kind, f"{type(exc).__name__}: {exc}", "model"
-            )
-            if not may_continue:
-                stop(
-                    CompletionStatus.FAILED,
-                    "the model call exhausted its reflection budget",
-                )
+            if not reflect(failure.kind, f"{type(exc).__name__}: {exc}", "model"):
                 break
             bounded_message(
-                f"MODEL CALL FAILED [{failure.kind}]: {type(exc).__name__}: {exc}"
+                tool_errors.render_reflection(
+                    reflections.last, header=f"Model call failed [{failure.kind}]."
+                )
             )
             continue
+        if bool(tools.cancelled()):
+            stop(CompletionStatus.CANCELLED, "cancelled during model turn")
+            break
         bounded_message(reply, role="assistant")
 
         # 6. Parse. A reply the parser cannot read is reflected on, not fatal
@@ -977,16 +861,11 @@ def step(
                     )[0],
                 )
             )
-            _recorded, may_continue = reflect(
+            if not reflect(
                 tool_errors.KIND_MALFORMED_TOOL_CALL,
                 _bounded(reply, cfg.max_output_chars),
                 "parse",
-            )
-            if not may_continue:
-                stop(
-                    CompletionStatus.FAILED,
-                    "the tool-call parse exhausted its reflection budget",
-                )
+            ):
                 break
             bounded_message(
                 tool_errors.render_reflection(
@@ -1006,6 +885,11 @@ def step(
         #    dispatched. The verifier gate is entirely below this branch, and
         #    it is the ONLY place a run can become verified.
         if name == DONE_TOOL:
+            action = take_steering("agent-final", tool=name)
+            if action == "abort":
+                break
+            if action != "none":
+                continue
             answer = str(args.get("answer") or "").strip()
             if not cfg.verifier_declared:
                 events.append(
@@ -1020,12 +904,11 @@ def step(
             else:
                 evidence = _run_verifier(tools, cfg, turn, events)
                 verification = evidence
+                if tools.cancelled():
+                    stop(CompletionStatus.CANCELLED, "cancelled during verification")
+                    break
                 clean = _evidence_is_clean(evidence)
-                status = (
-                    CompletionStatus.COMPLETED_VERIFIED.value
-                    if clean
-                    else CompletionStatus.FAILED.value
-                )
+                status = completion_from_verification(evidence)
                 end_reason = (
                     "the model finished and the declared verifier was clean"
                     if clean
@@ -1055,16 +938,11 @@ def step(
             if not approved:
                 # A refusal is non-retryable and therefore FREE: a user saying
                 # no must never be usable to exhaust the run's recovery budget.
-                _recorded, may_continue = reflect(
+                if not reflect(
                     tool_errors.KIND_COMMAND_REJECTED,
                     f"the approver refused {name} {_describe(args)}",
                     f"approve:{name}",
-                )
-                if not may_continue:
-                    stop(
-                        CompletionStatus.FAILED,
-                        "the approval refusals exhausted the budget",
-                    )
+                ):
                     break
                 bounded_message(
                     tool_errors.render_reflection(
@@ -1079,7 +957,13 @@ def step(
         if not exempt:
             mark = _fingerprint(name, args)
             repeats[mark] = repeats.get(mark, 0) + 1
-            if repeats[mark] > cfg.max_repeat_tool_calls:
+            limit = cfg.max_repeat_tool_calls
+            if name in {"shell", "bash"} and cfg.legacy_shell_repeat_cap is not None:
+                limit = min(limit, cfg.legacy_shell_repeat_cap)
+            if repeats[mark] > limit:
+                reason = (
+                    f"the same {name} call repeated {repeats[mark]} times at turn {turn}"
+                )
                 events.append(
                     _event(
                         "loop_guard",
@@ -1087,13 +971,11 @@ def step(
                         tool=name,
                         command=_describe(args),
                         repeats=repeats[mark],
-                        threshold=cfg.max_repeat_tool_calls,
+                        threshold=limit,
                     )
                 )
-                stop(
-                    CompletionStatus.FAILED,
-                    f"the same {name} call repeated {repeats[mark]} times at turn {turn}",
-                )
+                reflect(tool_errors.KIND_LOOP_DETECTED, reason, mark)
+                stop(CompletionStatus.FAILED, reason)
                 break
 
         # 10. Dispatch. Anything the tool raises is a failed CALL, never a
@@ -1127,11 +1009,12 @@ def step(
         if outcome.ok:
             reflections.note_success()
             bounded_message(
-                f"{name.upper()} ok: {_bounded(outcome.output, cfg.max_output_chars)}"
-                + (f"\n\n{constraints}" if constraints else ""),
+                f"## Tool result ({name}, ok)\n{_bounded(outcome.output, cfg.max_output_chars)}",
                 tool=name,
                 ok=True,
             )
+            if take_steering("agent-batch", tool=name) == "abort":
+                break
             continue
 
         # 11. A failed call becomes the next turn's input, classified by the
@@ -1152,22 +1035,11 @@ def step(
             tool_errors.KIND_COMMAND_REJECTED,
         ):
             events.append(_event("policy_refused", turn=turn, tool=name, kind=kind))
-        _recorded, may_continue = reflect(
+        if not reflect(
             kind,
-            _bounded(outcome.output, cfg.max_output_chars)
-            # P1/W2-T1, rung #8: a FAILURE is the moment a model is most likely
-            # to try the very thing it was told not to, so the durable
-            # constraints ride the failure evidence too - not only the success
-            # path. The ladder's decay arm wrote a forbidden path 53 times, and
-            # a model that has just been refused is the likeliest writer.
-            + (f"\n\n{constraints}" if constraints else ""),
+            _bounded(outcome.output, cfg.max_output_chars),
             f"{name}:{_describe(args)}",
-        )
-        if not may_continue:
-            stop(
-                CompletionStatus.FAILED,
-                f"the {name} call exhausted its reflection budget at turn {turn}",
-            )
+        ):
             break
         bounded_message(
             tool_errors.render_reflection(
@@ -1176,6 +1048,8 @@ def step(
             tool=name,
             ok=False,
         )
+        if take_steering("agent-batch", tool=name) == "abort":
+            break
     else:
         # The turn budget is the one cap with no off switch. Running out of it
         # is a failure with a named reason, never a quiet completion.
@@ -1186,6 +1060,8 @@ def step(
 
     # -- close -------------------------------------------------------------
 
+    reflection_report = reflections.report()
+    events.append(_event("recovery_stats", reflection=reflection_report))
     events.append(
         _event(
             TERMINAL_KIND,
@@ -1195,7 +1071,7 @@ def step(
             answer=answer,
             files_touched=files,
             verification=verification or {},
-            reflection=reflections.report(),
+            reflection=reflection_report,
         )
     )
     return events
@@ -1238,11 +1114,12 @@ def _run_verifier(
     if not isinstance(outcome, ToolOutcome):
         outcome = ToolOutcome(ok=bool(outcome), output=str(outcome))
     detail = dict(outcome.detail or {})
+    normalized = normalize_verification(detail)
     evidence = {
-        "target_passed": bool(detail.get("target_passed", False)),
-        "regression_passed": bool(detail.get("regression_passed", False)),
-        "flaky": bool(detail.get("flaky", False)),
-        "error": str(detail.get("error") or ""),
+        "target_passed": normalized["target_passed"],
+        "regression_passed": normalized["regression_passed"],
+        "flaky": normalized["flaky"],
+        "error": str(normalized.get("error") or ""),
         "target_test": cfg.target_test,
         "test_command": cfg.test_command,
     }
@@ -1258,21 +1135,8 @@ def _run_verifier(
 
 
 def _evidence_is_clean(evidence: Mapping[str, Any]) -> bool:
-    """Whether verifier evidence proves a clean target AND regression pass.
-
-    The same three-term conjunction the rest of this project mints
-    `completed_verified` on, re-derived here rather than imported so this
-    module has no dependency on a completion policy. An absent key is False,
-    not a default: an evidence block that omits a term cannot be used to claim
-    it.
-    """
-    if not evidence or evidence.get("error"):
-        return False
-    return bool(
-        evidence.get("target_passed")
-        and evidence.get("regression_passed")
-        and not evidence.get("flaky")
-    )
+    """Delegate evidence validation to the dependency-free shared authority."""
+    return verification_is_clean(evidence)
 
 
 def _failure_kind(outcome: ToolOutcome, name: str, args: Mapping[str, Any]) -> str:
@@ -1288,7 +1152,7 @@ def _failure_kind(outcome: ToolOutcome, name: str, args: Mapping[str, Any]) -> s
     if name == VERIFIER_TOOL:
         return tool_errors.KIND_VERIFICATION_FAILED
     return tool_errors.classify(
-        int(outcome.exit_code or 0),
+        int(outcome.exit_code or 1),
         str(outcome.output or ""),
         "",
         bool(outcome.timed_out),

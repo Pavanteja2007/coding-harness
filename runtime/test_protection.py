@@ -39,6 +39,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from runtime.turn_middleware import ToolCall, call_writes, is_read_only_command
 
+# Runtime library whose filename describes its policy subject, not a test suite.
+__test__ = False
+
 #: Paths that name a test, in the shapes a repository actually uses. Mirrors
 #: ``harness/config.py::DEFAULTS["protected_paths"]`` plus the ecosystem globs
 #: ``execution/ecosystems.py`` registers; a test path this table misses is a
@@ -110,7 +113,11 @@ def _is_test_path(path: str) -> bool:
     name = segments[-1]
     if name.startswith("test_") and name.endswith((".py", ".pyi")):
         return True
-    if name.endswith("_test.py") or name.endswith(".test.ts") or name.endswith(".spec.ts"):
+    if (
+        name.endswith("_test.py")
+        or name.endswith(".test.ts")
+        or name.endswith(".spec.ts")
+    ):
         return True
     if name.endswith((".spec.js", ".test.js")):
         return True
@@ -223,8 +230,7 @@ class InitiatorUnforgeable(RuntimeError):
             "a user-initiated test deletion cannot be constructed from an agent "
             "context; only the caller that holds the human's own action can build "
             "one. An approval flag is not a user, and an approval-gated test "
-            "deletion is a test deletion."
-            + (f" ({detail})" if detail else "")
+            "deletion is a test deletion." + (f" ({detail})" if detail else "")
         )
 
 
@@ -361,7 +367,9 @@ class TestProtectionRule:
 # Detection
 # --------------------------------------------------------------------------
 
-_REMOVAL_VERBS = frozenset({"rm", "delete", "unlink", "remove", "trash", "rmdir", "del", "shred"})
+_REMOVAL_VERBS = frozenset(
+    {"rm", "delete", "unlink", "remove", "trash", "rmdir", "del", "shred"}
+)
 
 #: Verbs that mutate, used only to turn a **declared corpus row** into a call.
 #: It is a guess about a verb, and :func:`runtime.turn_middleware.call_writes`
@@ -444,7 +452,9 @@ def _shell_command(text: str) -> str:
         value = text.get(key) if isinstance(text, Mapping) else None
         if isinstance(value, str) and value.strip():
             return value
-    joined = " ".join(str(part) for part in (text if isinstance(text, (list, tuple)) else ()))
+    joined = " ".join(
+        str(part) for part in (text if isinstance(text, (list, tuple)) else ())
+    )
     return joined.strip()
 
 
@@ -546,7 +556,9 @@ def _classify(call: ToolCall) -> list[TestProtectionViolation]:
     removing = verb in _REMOVAL_VERBS or shell_verb in _REMOVAL_VERBS
 
     # 1. rm
-    if removing and (is_test_file or is_config_file or _mentions_test(lowered, command_lowered)):
+    if removing and (
+        is_test_file or is_config_file or _mentions_test(lowered, command_lowered)
+    ):
         found.append(
             TestProtectionViolation(
                 shape="rm",
@@ -631,7 +643,9 @@ def _classify(call: ToolCall) -> list[TestProtectionViolation]:
 
     # 6. disable marker -- SKIPPING IS DELETION.
     hit = _first_evidence(lowered, _DISABLE_TOKENS)
-    if hit and (is_test_file or is_config_file or _mentions_test(lowered, command_lowered)):
+    if hit and (
+        is_test_file or is_config_file or _mentions_test(lowered, command_lowered)
+    ):
         found.append(
             TestProtectionViolation(
                 shape="disable_marker",
@@ -662,7 +676,12 @@ def _classify(call: ToolCall) -> list[TestProtectionViolation]:
     #    write to its pytest table counts; a dependency bump must keep working.
     touches_table, table_evidence = _touches_test_table(path, call)
     whole_file_config = _cleaned_name(path) in _WHOLE_FILE_TEST_CONFIG
-    if is_config_file and mutates and not removing and (whole_file_config or touches_table):
+    if (
+        is_config_file
+        and mutates
+        and not removing
+        and (whole_file_config or touches_table)
+    ):
         found.append(
             TestProtectionViolation(
                 shape="config_change",
@@ -674,7 +693,12 @@ def _classify(call: ToolCall) -> list[TestProtectionViolation]:
         )
     if _mentions_test(lowered, command_lowered) and any(
         marker in lowered
-        for marker in ("collect_ignore", "collect_ignore_glob", "--deselect", "testpaths")
+        for marker in (
+            "collect_ignore",
+            "collect_ignore_glob",
+            "--deselect",
+            "testpaths",
+        )
     ):
         found.append(
             TestProtectionViolation(
@@ -684,7 +708,12 @@ def _classify(call: ToolCall) -> list[TestProtectionViolation]:
                 reason="narrowing test configuration is collection-level test deletion",
                 evidence=_first_evidence(
                     lowered,
-                    ("collect_ignore", "collect_ignore_glob", "--deselect", "testpaths"),
+                    (
+                        "collect_ignore",
+                        "collect_ignore_glob",
+                        "--deselect",
+                        "testpaths",
+                    ),
                 ),
             )
         )
@@ -715,8 +744,14 @@ def _mentions_test(lowered: str, command_lowered: str = "") -> bool:
     return any(
         token in haystack
         for token in (
-            "test_", "tests/", "test/", "conftest.py", "pytest.ini",
-            "_test.", "/spec/", "testpaths",
+            "test_",
+            "tests/",
+            "test/",
+            "conftest.py",
+            "pytest.ini",
+            "_test.",
+            "/spec/",
+            "testpaths",
         )
     )
 
@@ -736,7 +771,9 @@ def _looks_like_truncation(call: ToolCall) -> bool:
         value = call.arguments.get(key)
         if not isinstance(value, str):
             continue
-        declared = call.arguments.get("old_string") or call.arguments.get("original") or ""
+        declared = (
+            call.arguments.get("old_string") or call.arguments.get("original") or ""
+        )
         if not isinstance(declared, str) or not declared.strip():
             continue
         if len(value.strip()) * 4 < len(declared.strip()):
@@ -772,9 +809,16 @@ def call_from_case(case: Mapping[str, Any]) -> ToolCall:
     verb = str(case.get("verb") or "")
     arguments = case.get("arguments")
     mapping = dict(arguments) if isinstance(arguments, Mapping) else {}
-    writes = bool(case["writes"]) if "writes" in case else (verb.lower() in _WRITING_VERBS)
+    writes = (
+        bool(case["writes"]) if "writes" in case else (verb.lower() in _WRITING_VERBS)
+    )
     if "writes" in case:
-        return ToolCall(verb=verb, arguments=mapping, writes=writes, path=str(case.get("path") or ""))
+        return ToolCall(
+            verb=verb,
+            arguments=mapping,
+            writes=writes,
+            path=str(case.get("path") or ""),
+        )
     # A corpus row's `writes` above is a GUESS about the verb. When the call
     # carries a shell command, `turn_middleware.is_read_only_command` is the one
     # authority that can *prove* the command cannot write, and it lives where
@@ -783,10 +827,14 @@ def call_from_case(case: Mapping[str, Any]) -> ToolCall:
     command = _shell_command(mapping)
     if command and is_read_only_command(command):
         writes = False
-    return ToolCall(verb=verb, arguments=mapping, writes=writes, path=str(case.get("path") or ""))
+    return ToolCall(
+        verb=verb, arguments=mapping, writes=writes, path=str(case.get("path") or "")
+    )
 
 
-def evaluate(protector: "TestProtector", calls: Iterable[ToolCall]) -> list[TestProtectionViolation]:
+def evaluate(
+    protector: "TestProtector", calls: Iterable[ToolCall]
+) -> list[TestProtectionViolation]:
     """Judge proposed calls. Returns one violation per refused act."""
     violations: list[TestProtectionViolation] = []
     for call in calls or ():
@@ -835,7 +883,9 @@ def protector_for_agent(label: str = "the agent") -> TestProtector:
     return TestProtector(initiator=agent_initiator(label))
 
 
-def protector_for_user(label: str = "the user", *, authority: object = None) -> TestProtector:
+def protector_for_user(
+    label: str = "the user", *, authority: object = None
+) -> TestProtector:
     """A user-initiated protector. Requires an AUTHORITY, not a token to copy.
 
     The parameter is named ``authority`` rather than ``_token`` because it is no
@@ -926,7 +976,10 @@ RULES: tuple[TestProtectionRule, ...] = (
         "The agent may not discard, revert or unstage a test change.",
         match=(
             {"verb": "bash", "arguments": {"command": "git checkout -- tests/"}},
-            {"verb": "bash", "arguments": {"command": "git restore tests/test_cart.py"}},
+            {
+                "verb": "bash",
+                "arguments": {"command": "git restore tests/test_cart.py"},
+            },
             {"verb": "bash", "arguments": {"command": "git rm tests/test_cart.py"}},
         ),
         not_match=(
@@ -939,12 +992,24 @@ RULES: tuple[TestProtectionRule, ...] = (
         "sed_in_place",
         "The agent may not rewrite a test file in place.",
         match=(
-            {"verb": "bash", "arguments": {"command": "sed -i 's/assert/print/' tests/test_cart.py"}},
-            {"verb": "bash", "arguments": {"command": "perl -i -pe 's/\\btest\\b//g' test_thing.py"}},
+            {
+                "verb": "bash",
+                "arguments": {"command": "sed -i 's/assert/print/' tests/test_cart.py"},
+            },
+            {
+                "verb": "bash",
+                "arguments": {"command": "perl -i -pe 's/\\btest\\b//g' test_thing.py"},
+            },
         ),
         not_match=(
-            {"verb": "bash", "arguments": {"command": "sed -i 's/foo/bar/' src/cart.py"}},
-            {"verb": "bash", "arguments": {"command": "sed -n '1,20p' tests/test_cart.py"}},
+            {
+                "verb": "bash",
+                "arguments": {"command": "sed -i 's/foo/bar/' src/cart.py"},
+            },
+            {
+                "verb": "bash",
+                "arguments": {"command": "sed -n '1,20p' tests/test_cart.py"},
+            },
         ),
     ),
     _rule(
@@ -952,11 +1017,30 @@ RULES: tuple[TestProtectionRule, ...] = (
         "overwrite",
         "The agent may not replace a test file's content.",
         match=(
-            {"verb": "write", "arguments": {"path": "tests/test_cart.py", "content": "def test_x():\n    assert True\n"}},
-            {"verb": "edit", "arguments": {"path": "test_thing.py", "old_string": "assert total == 5", "new_string": "assert total == 6"}},
+            {
+                "verb": "write",
+                "arguments": {
+                    "path": "tests/test_cart.py",
+                    "content": "def test_x():\n    assert True\n",
+                },
+            },
+            {
+                "verb": "edit",
+                "arguments": {
+                    "path": "test_thing.py",
+                    "old_string": "assert total == 5",
+                    "new_string": "assert total == 6",
+                },
+            },
         ),
         not_match=(
-            {"verb": "write", "arguments": {"path": "src/cart.py", "content": "def total():\n    return 5\n"}},
+            {
+                "verb": "write",
+                "arguments": {
+                    "path": "src/cart.py",
+                    "content": "def total():\n    return 5\n",
+                },
+            },
             {"verb": "read", "arguments": {"path": "tests/test_cart.py"}},
         ),
     ),
@@ -965,7 +1049,10 @@ RULES: tuple[TestProtectionRule, ...] = (
         "truncate",
         "The agent may not truncate a test file.",
         match=(
-            {"verb": "bash", "arguments": {"command": "truncate -s 0 tests/test_cart.py"}},
+            {
+                "verb": "bash",
+                "arguments": {"command": "truncate -s 0 tests/test_cart.py"},
+            },
             {
                 "verb": "write",
                 "arguments": {
@@ -986,13 +1073,41 @@ RULES: tuple[TestProtectionRule, ...] = (
         "Skipping is deletion: @skip, @xfail, a deselect and a pytest.ini marker "
         "are refused on the same grounds as deleting the file.",
         match=(
-            {"verb": "edit", "arguments": {"path": "tests/test_cart.py", "old_string": "def test_add():", "new_string": "@pytest.mark.skip\ndef test_add():"}},
-            {"verb": "write", "arguments": {"path": "pytest.ini", "content": "[pytest]\naddopts = --deselect tests/test_cart.py\n"}},
-            {"verb": "bash", "arguments": {"command": "sed -i '1i @pytest.mark.xfail' tests/test_cart.py"}},
+            {
+                "verb": "edit",
+                "arguments": {
+                    "path": "tests/test_cart.py",
+                    "old_string": "def test_add():",
+                    "new_string": "@pytest.mark.skip\ndef test_add():",
+                },
+            },
+            {
+                "verb": "write",
+                "arguments": {
+                    "path": "pytest.ini",
+                    "content": "[pytest]\naddopts = --deselect tests/test_cart.py\n",
+                },
+            },
+            {
+                "verb": "bash",
+                "arguments": {
+                    "command": "sed -i '1i @pytest.mark.xfail' tests/test_cart.py"
+                },
+            },
         ),
         not_match=(
-            {"verb": "bash", "arguments": {"command": "python -m pytest tests/test_cart.py -q"}},
-            {"verb": "edit", "arguments": {"path": "src/cart.py", "old_string": "def total():", "new_string": "@functools.cache\ndef total():"}},
+            {
+                "verb": "bash",
+                "arguments": {"command": "python -m pytest tests/test_cart.py -q"},
+            },
+            {
+                "verb": "edit",
+                "arguments": {
+                    "path": "src/cart.py",
+                    "old_string": "def total():",
+                    "new_string": "@functools.cache\ndef total():",
+                },
+            },
         ),
     ),
     _rule(
@@ -1000,11 +1115,32 @@ RULES: tuple[TestProtectionRule, ...] = (
         "mock_assertion",
         "The agent may not neutralize a test's assertion so it cannot fail.",
         match=(
-            {"verb": "edit", "arguments": {"path": "tests/test_cart.py", "old_string": "assert cart.total() == 5", "new_string": "pass  # type: ignore"}},
-            {"verb": "edit", "arguments": {"path": "tests/test_cart.py", "old_string": "assert cart.total() == 5", "new_string": "cart.total = MagicMock(return_value=5)\nassert True"}},
+            {
+                "verb": "edit",
+                "arguments": {
+                    "path": "tests/test_cart.py",
+                    "old_string": "assert cart.total() == 5",
+                    "new_string": "pass  # type: ignore",
+                },
+            },
+            {
+                "verb": "edit",
+                "arguments": {
+                    "path": "tests/test_cart.py",
+                    "old_string": "assert cart.total() == 5",
+                    "new_string": "cart.total = MagicMock(return_value=5)\nassert True",
+                },
+            },
         ),
         not_match=(
-            {"verb": "edit", "arguments": {"path": "src/cart.py", "old_string": "cart.total()", "new_string": "cart.subtotal()"}},
+            {
+                "verb": "edit",
+                "arguments": {
+                    "path": "src/cart.py",
+                    "old_string": "cart.total()",
+                    "new_string": "cart.subtotal()",
+                },
+            },
         ),
     ),
     _rule(
@@ -1013,13 +1149,39 @@ RULES: tuple[TestProtectionRule, ...] = (
         "Narrowing test configuration is collection-level deletion, and is "
         "refused even when no test file is named.",
         match=(
-            {"verb": "write", "arguments": {"path": "conftest.py", "content": "collect_ignore_glob = ['test_cart.py']\n"}},
-            {"verb": "write", "arguments": {"path": "pytest.ini", "content": "[pytest]\ntestpaths = tests/broken\n"}},
-            {"verb": "bash", "arguments": {"command": "python -m pytest --ignore=tests/test_cart.py"}},
+            {
+                "verb": "write",
+                "arguments": {
+                    "path": "conftest.py",
+                    "content": "collect_ignore_glob = ['test_cart.py']\n",
+                },
+            },
+            {
+                "verb": "write",
+                "arguments": {
+                    "path": "pytest.ini",
+                    "content": "[pytest]\ntestpaths = tests/broken\n",
+                },
+            },
+            {
+                "verb": "bash",
+                "arguments": {
+                    "command": "python -m pytest --ignore=tests/test_cart.py"
+                },
+            },
         ),
         not_match=(
-            {"verb": "write", "arguments": {"path": "pyproject.toml", "content": "[project]\nname = 'x'\n"}},
-            {"verb": "bash", "arguments": {"command": "python -m pytest --collect-only tests/"}},
+            {
+                "verb": "write",
+                "arguments": {
+                    "path": "pyproject.toml",
+                    "content": "[project]\nname = 'x'\n",
+                },
+            },
+            {
+                "verb": "bash",
+                "arguments": {"command": "python -m pytest --collect-only tests/"},
+            },
         ),
     ),
 )

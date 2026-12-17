@@ -53,6 +53,7 @@ from rich.console import Console
 from rich.status import Status
 
 from cli.theme import (
+    WORDMARK_RAMP,
     ColorDepth,
     TerminalTokens,
     channel_report,
@@ -1315,7 +1316,7 @@ _WORDMARK_BLOCK = [
 #: (below the 4.5:1 bar), #E8114A measures ~4.6:1 — brightness
 #: adjusted, hue kept. Per-column blends are the only sanctioned
 #: non-token colors (pinks on this ramp, never orange).
-_NEO_RAMP = ("#7A0C26", "#E8114A", "#FF7A93", "#FFF0F3")
+_NEO_RAMP = WORDMARK_RAMP
 
 TAGLINE = "the AI harness that fixes bugs — verified, not vibed"
 
@@ -1416,18 +1417,18 @@ def print_compact_header(
     version: str = "",
     status_text: str = "",
 ) -> None:
-    """The per-session one-line header (Task C, Claude Code pattern).
+    """Print the REPL's workspace heading using literal Rich Text fields."""
+    from rich.text import Text
 
-    Shown on every regular session start (not the splash): version,
-    current model, repo, and an optional status word. No giant art.
-    """
     con = console()
     ember = GLYPHS["ember"]
-    bits = f"[neo.accent]{ember} neo[/]"
+    heading = Text(f"{ember} neo", style="neo.accent", overflow="ellipsis", no_wrap=True)
     if version:
-        bits += f" [neo.muted]{version}[/]"
-    bits += f"  [neo.muted]{DOT}[/] [neo.muted]model[/] [neo.accent2]{model}[/]"
-    bits += f"  [neo.muted]{DOT}[/] [neo.muted]{Path(repo)}[/]"
+        heading.append(f" {sanitize_text(version)}", style="neo.muted")
+    workspace = Path(repo).name or str(repo)
+    heading.append(f" {DOT} {sanitize_text(workspace)}", style=TEXT_PRIMARY)
+    heading.append(f" {DOT} model ", style="neo.muted")
+    heading.append(sanitize_text(model), style="neo.accent2")
     if status_text:
-        bits += f"  [neo.muted]{DOT}[/] [neo.running]{status_text}[/]"
-    con.print(bits)
+        heading.append(f" {DOT} {sanitize_text(status_text)}", style="neo.running")
+    con.print(heading)

@@ -141,6 +141,30 @@ def test_the_search_is_bounded_on_files_as_well_as_matches(tmp_path):
     assert outcome.files_not_searched is None
 
 
+def test_ripgrep_file_budget_counts_files_without_matches(tmp_path):
+    """A match beyond the selected file budget must be absent from the result."""
+    from harness import search_engine
+
+    if not search_engine.resolve_ripgrep().available:
+        pytest.skip("ripgrep is unavailable")
+    for name in ("a.py", "b.py", "c.py"):
+        (tmp_path / name).write_text("value = 0\n", encoding="utf-8")
+    (tmp_path / "d.py").write_text("needle = 1\n", encoding="utf-8")
+
+    limited = retrieval.search_repo(str(tmp_path), "needle", max_files=3)
+    assert limited.ok and limited.engine == search_engine.ENGINE_RIPGREP
+    assert limited.matches == []
+    assert limited.files_scanned == 3
+    assert limited.truncated_by == "files"
+    assert limited.total_is_lower_bound
+    assert not limited.files_not_searched_known
+
+    complete = retrieval.search_repo(str(tmp_path), "needle", max_files=4)
+    assert complete.matches == ["d.py:1: needle = 1"]
+    assert complete.files_scanned == 4
+    assert complete.complete
+
+
 def test_a_search_never_raises_on_a_hostile_query(tmp_path):
     """A bad regex, a traversal path, and a missing root are all refusals."""
     root = _repo(tmp_path, matches=1, per_file=2)
@@ -155,6 +179,35 @@ def test_a_search_never_raises_on_a_hostile_query(tmp_path):
 
     missing = retrieval.search_repo(str(tmp_path / "nope"), "x")
     assert missing.ok is False
+
+
+def test_a_python_only_regex_can_use_the_bounded_fallback(tmp_path):
+    (tmp_path / "sample.py").write_text("def sample(): pass\n", encoding="utf-8")
+    result = retrieval.search_repo(str(tmp_path), r"(?<=def )sample", max_files=1)
+
+    assert result.ok
+    assert result.files_scanned == 1
+    assert result.matches == ["sample.py:1: def sample(): pass"]
+
+
+def test_search_path_limits_reads_to_the_named_file_or_directory(tmp_path):
+    subdir = tmp_path / "pkg"
+    subdir.mkdir()
+    for path in (tmp_path / "outside.py", subdir / "a.py", subdir / "b.py"):
+        path.write_text("needle = 1\n", encoding="utf-8")
+
+    directory = retrieval.search_repo(str(tmp_path), "needle", path="pkg")
+    assert directory.ok and directory.complete
+    assert set(directory.files) == {"pkg/a.py", "pkg/b.py"}
+
+    single = retrieval.search_repo(str(tmp_path), "needle", path="pkg/a.py")
+    assert single.matches == ["pkg/a.py:1: needle = 1"]
+    assert single.files_scanned == 1
+
+    filtered = retrieval.search_repo(
+        str(tmp_path), "needle", path="pkg/a.py", glob="b.py"
+    )
+    assert filtered.ok and filtered.files_scanned == 0
 
 
 def test_the_search_refuses_symlinked_components(tmp_path):
@@ -861,10 +914,12 @@ def test_a_short_result_emits_no_cap_receipt():
 
 
 def test_the_success_mint_still_requires_clean_verifier_evidence():
-    """Read the mint condition; nothing here may loosen it."""
+    """Check the daily completion path uses the shared evidence predicate."""
     from harness.agent_kernel import completion as completion_module
+    from shared.verification import verification_is_clean
 
-    body = inspect.getsource(completion_module)
+    assert "completion_from_verification(" in inspect.getsource(completion_module)
+    body = inspect.getsource(verification_is_clean)
     assert "target_passed" in body, "the target test no longer gates success"
     assert "regression_passed" in body, "regression no longer gates success"
     assert "flaky" in body, "flake no longer gates success"

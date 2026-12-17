@@ -30,6 +30,8 @@ The five required proofs, by name:
 
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import threading
 import time
@@ -646,16 +648,18 @@ def test_an_abort_is_taken_once_and_never_double_consumed(tmp_path) -> None:
     out, _seen, _repo, log_root = _run_with_id(
         tmp_path, "read it twice", script, task_id
     )
-    assert out["status"] == "failed"
-    assert "abort" in out["answer"].lower()
+    assert out["status"] == "cancelled"
+    assert "abort" in out["end_reason"].lower()
 
     ops = _ops(log_root / task_id)
     assert ops.count("inject") == 1
     assert ops.count("consume") == 1, f"the abort was consumed twice: {ops}"
     aborts = _of(_trace(log_root, task_id), "steering_abort")
     assert len(aborts) == 1
-    # The read's result was still emitted before the run ended.
-    assert _of(_trace(log_root, task_id), "tool_result") == [] or True
+    rows = _trace(log_root, task_id)
+    assert next(i for i, row in enumerate(rows) if row["kind"] == "tool_result") < next(
+        i for i, row in enumerate(rows) if row["kind"] == "steering_abort"
+    )
     assert out["steering_queue"]["undelivered"] == []
 
 
@@ -784,19 +788,22 @@ def test_the_verifier_gate_is_not_weakened_by_this_round(tmp_path) -> None:
     that line and can only ever postpone a result, never produce one — which
     is why the check is scoped to the minting statements themselves.
     """
-    src = (Path(__file__).resolve().parents[1] / "harness" / "agent_loop.py").read_text(
-        encoding="utf-8"
+    from harness.agent_loop_step import step
+
+    done = next(
+        node
+        for node in ast.walk(ast.parse(inspect.getsource(step)))
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "name == DONE_TOOL"
     )
-    done_branch = src.rsplit('if tool == "done":', 1)[1].split("\n        if ", 1)[0]
-    assert "completed_unverified" not in done_branch
-    minting = done_branch.split("answer = str(", 1)[1]
-    for name in ("steering", "QueuedSteering", "queued", "deliver"):
-        assert name not in minting, (
-            f"{name!r} appears in the statements that mint the final result"
-        )
-    # The mint is still keyed on verifier evidence, when a verifier exists.
-    assert 'verification.get("target_passed")' in minting
-    assert 'and not verification.get("flaky")' in minting
+    calls = {
+        node.func.id: node
+        for node in ast.walk(done)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert calls["take_steering"].lineno < calls["_run_verifier"].lineno
+    assert [ast.unparse(arg) for arg in calls["completion_from_verification"].args] == [
+        "evidence"
+    ]
 
     out, _seen, _repo, _logs = _run(
         tmp_path, "claim victory", lambda n, _m: '{"tool": "done", "answer": "done"}'

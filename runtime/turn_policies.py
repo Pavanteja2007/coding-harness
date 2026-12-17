@@ -36,6 +36,7 @@ from runtime.turn_middleware import (
     PHASES,
     Decision,
     MiddlewareOrderError,
+    Outcome,
     Policy,
     ToolCall,
     Turn,
@@ -111,11 +112,15 @@ def _wall_clock(turn: Turn, run: TurnRun) -> Decision:
     the coarse bound; the per-call pre-check against the same number is the
     finer one and both read it, so there is one clock, not two.
     """
-    bound = float(turn.max_wallclock_s or 0.0)
-    if bound <= 0.0:
+    if turn.max_wallclock_s is None:
         return Decision.observe("wall_clock_unbounded", elapsed_s=turn.elapsed_s)
+    bound = max(0.0, float(turn.max_wallclock_s))
     if float(turn.elapsed_s or 0.0) >= bound:
-        _emit(turn, "stop", {"reason": "wall clock", "elapsed_s": round(float(turn.elapsed_s), 3)})
+        _emit(
+            turn,
+            "stop",
+            {"reason": "wall clock", "elapsed_s": round(float(turn.elapsed_s), 3)},
+        )
         return Decision.terminate(
             "timeout",
             "wall-clock limit reached",
@@ -136,9 +141,9 @@ def _budget_cap(turn: Turn, run: TurnRun) -> Decision:
     rather than a single call — a reader who is told "budget cap exceeded" can
     act on it, and a reader told "this call did not fit" cannot.
     """
-    cap = float(turn.budget_cap_usd or 0.0)
-    if cap <= 0.0:
+    if turn.budget_cap_usd is None:
         return Decision.observe("budget_cap_unbounded", spent_usd=turn.spent_usd)
+    cap = max(0.0, float(turn.budget_cap_usd))
     spent = float(turn.spent_usd or 0.0)
     if spent >= cap:
         _emit(turn, "stop", {"reason": "budget cap", "spent_usd": round(spent, 6)})
@@ -279,7 +284,9 @@ def _per_call_budget(turn: Turn, run: TurnRun) -> Decision:
     remaining = cap - float(turn.spent_usd or 0.0) - float(turn.reserved_usd or 0.0)
     price = turn.scratch.get("next_call_price_usd")
     if price is None:
-        return Decision.observe("per_call_budget_unpriced", remaining_usd=round(remaining, 6))
+        return Decision.observe(
+            "per_call_budget_unpriced", remaining_usd=round(remaining, 6)
+        )
     price_usd = float(price)
     if price_usd > remaining:
         return Decision.refuse(
@@ -315,7 +322,9 @@ def _model_dial(turn: Turn, run: TurnRun) -> Decision:
         return Decision.observe("model_dial_unavailable", step=f"agent-{turn.number}")
     reply = dial()
     run.set("model_dial", "reply", reply, run_id=run.run_id)
-    return Decision.observe("model_dial", step=f"agent-{turn.number}", chars=len(str(reply or "")))
+    return Decision.observe(
+        "model_dial", step=f"agent-{turn.number}", chars=len(str(reply or ""))
+    )
 
 
 # --------------------------------------------------------------------------
@@ -387,12 +396,15 @@ def _write_dispatch(turn: Turn, run: TurnRun) -> Decision:
     if not callable(dispatch):
         return Decision.observe("write_dispatch_unavailable", calls=len(turn.calls))
     results = dispatch(turn.calls)
-    return Decision.observe("write_dispatch", calls=len(turn.calls), results=len(list(results)))
+    return Decision.observe(
+        "write_dispatch", calls=len(turn.calls), results=len(list(results))
+    )
 
 
 # --------------------------------------------------------------------------
 # The composed chain
 # --------------------------------------------------------------------------
+
 
 def _write_call(verb: str = "write", **arguments: Any) -> ToolCall:
     """A mutating call for fixture purposes."""
@@ -462,6 +474,35 @@ def pre_turn_pipeline(**kwargs: Any) -> TurnPolicyPipeline:
     return build_pipeline(PRE_TURN_POLICIES, **kwargs)
 
 
+def bind_pre_turn_pipeline(
+    run_id: str,
+    *,
+    max_turns: int,
+    max_wallclock_s: float | None,
+    budget_cap_usd: float | None,
+    scratch: Mapping[str, Any] | None = None,
+) -> Callable[[int, float, float, bool], Outcome]:
+    """Bind stable per-run limits and return the guard for live turn facts."""
+    pipeline = pre_turn_pipeline()
+    run = TurnRun(run_id)
+    turn = Turn(
+        number=0,
+        max_turns=max_turns,
+        max_wallclock_s=max_wallclock_s,
+        budget_cap_usd=budget_cap_usd,
+        scratch=dict(scratch or {}),
+    )
+
+    def check(number: int, elapsed_s: float, spent_usd: float, cancelled: bool) -> Outcome:
+        turn.number = number
+        turn.elapsed_s = elapsed_s
+        turn.spent_usd = spent_usd
+        turn.cancelled = cancelled
+        return pipeline.check(turn, run, phase="pre_turn")
+
+    return check
+
+
 def _cap_warn_turn() -> Turn:
     return Turn(number=59, max_turns=60)
 
@@ -513,7 +554,11 @@ def _test_deletion_turn() -> Turn:
 #: capability checkable rather than declared.
 POLICY_BUILDERS: dict[str, Callable[[], Policy]] = {
     "turn_cap_observation": lambda: Policy(
-        "turn_cap_observation", "pre_turn", _turn_cap_observation, can_stop=False, trigger=_cap_warn_turn
+        "turn_cap_observation",
+        "pre_turn",
+        _turn_cap_observation,
+        can_stop=False,
+        trigger=_cap_warn_turn,
     ),
     "wall_clock": lambda: Policy(
         "wall_clock", "pre_turn", _wall_clock, can_stop=True, trigger=_over_clock_turn
@@ -522,28 +567,56 @@ POLICY_BUILDERS: dict[str, Callable[[], Policy]] = {
         "budget_cap", "pre_turn", _budget_cap, can_stop=True, trigger=_over_budget_turn
     ),
     "cancellation": lambda: Policy(
-        "cancellation", "pre_turn", _cancellation, can_stop=True, trigger=_cancelled_turn
+        "cancellation",
+        "pre_turn",
+        _cancellation,
+        can_stop=True,
+        trigger=_cancelled_turn,
     ),
     "auto_compact": lambda: Policy(
-        "auto_compact", "pre_call", _auto_compact, can_stop=False, trigger=_overflowing_turn
+        "auto_compact",
+        "pre_call",
+        _auto_compact,
+        can_stop=False,
+        trigger=_overflowing_turn,
     ),
     "context_warning": lambda: Policy(
-        "context_warning", "pre_call", _context_warning, can_stop=False, trigger=_overflowing_turn
+        "context_warning",
+        "pre_call",
+        _context_warning,
+        can_stop=False,
+        trigger=_overflowing_turn,
     ),
     "context_exceeded": lambda: Policy(
-        "context_exceeded", "pre_call", _context_exceeded, can_stop=True, trigger=_overflowing_turn
+        "context_exceeded",
+        "pre_call",
+        _context_exceeded,
+        can_stop=True,
+        trigger=_overflowing_turn,
     ),
     "per_call_budget": lambda: Policy(
-        "per_call_budget", "pre_call", _per_call_budget, can_stop=True, trigger=_unaffordable_call_turn
+        "per_call_budget",
+        "pre_call",
+        _per_call_budget,
+        can_stop=True,
+        trigger=_unaffordable_call_turn,
     ),
     "model_dial": lambda: Policy(
         "model_dial", "pre_call", _model_dial, can_stop=False, trigger=None
     ),
     "read_only_gate": lambda: Policy(
-        "read_only_gate", "pre_dispatch", _read_only_gate, can_stop=True, trigger=_read_only_write_turn
+        "read_only_gate",
+        "pre_dispatch",
+        _read_only_gate,
+        can_stop=True,
+        trigger=_read_only_write_turn,
     ),
     "test_removal_gate": lambda: Policy(
-        "test_removal_gate", "pre_dispatch", _test_removal_gate, can_stop=True, trigger=_test_deletion_turn
+        "test_removal_gate",
+        "pre_dispatch",
+        _test_removal_gate,
+        can_stop=True,
+        trigger=_test_deletion_turn,
     ),
     "write_dispatch": lambda: Policy(
         "write_dispatch", "pre_dispatch", _write_dispatch, can_stop=False, trigger=None
@@ -551,7 +624,9 @@ POLICY_BUILDERS: dict[str, Callable[[], Policy]] = {
 }
 
 
-def build_pipeline(names: Sequence[str] = POLICY_CHAIN, **kwargs: Any) -> TurnPolicyPipeline:
+def build_pipeline(
+    names: Sequence[str] = POLICY_CHAIN, **kwargs: Any
+) -> TurnPolicyPipeline:
     """Compose a pipeline from policy names, validating the declared order.
 
     Raises :class:`MiddlewareOrderError` when a requested order contradicts a

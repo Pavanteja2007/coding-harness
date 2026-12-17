@@ -46,15 +46,19 @@ Public surface
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
+import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import skipset
 
@@ -444,12 +448,14 @@ def engine_report() -> Dict[str, Any]:
 
 @dataclass
 class RipgrepSearch:
-    """Result of one ripgrep invocation, already bounded."""
+    """Results and coverage of a bounded ripgrep search."""
 
     ok: bool = True
     lines: List[str] = field(default_factory=list)
     files: List[str] = field(default_factory=list)
     files_scanned: int = 0
+    files_attempted: int = 0
+    partial_file_scan: bool = False
     over_cap: bool = False
     total_is_lower_bound: bool = False
     duration_s: float = 0.0
@@ -465,130 +471,201 @@ def ripgrep_search(
     *,
     file_glob: str = "",
     cap: int = 50,
+    max_files: int = 5000,
     timeout_s: float = DEFAULT_TIMEOUT_S,
 ) -> RipgrepSearch:
-    """Run one bounded ripgrep search and return structured results.
-
-    The bounds are applied HERE, to ripgrep's own output, rather than trusted
-    to ripgrep: ``--max-count`` is per-file and would let a thousand-file
-    repository return a thousand files each at the cap, which is not the same
-    bound the Python fallback enforces. Keeping the bound in one place is what
-    makes the two engines interchangeable.
-
-    Every returned path is re-checked with :func:`path_is_under` against the
-    repository root. ripgrep honours ``--glob`` exclusions, but "the engine
-    respected our list" is an assumption about a subprocess, and the boundary
-    check is one ``os.path.commonpath`` — cheaper than a traversal bug.
-    """
-    import time
-
+    """Search at most `max_files` discovered source paths inside `repo_root`."""
     if not resolution.available:
         return RipgrepSearch(
             ok=False,
             error="engine_unavailable",
             reason=resolution.reason or "ripgrep is not available",
         )
-    argv: List[str] = [
-        str(resolution.path),
-        "--json",
-        "--no-messages",
-        "--no-heading",
-        "--color",
-        "never",
-        "--line-number",
-        "--with-filename",
-        "--smart-case",
-        "--max-filesize",
-        str(skipset.LARGE_FILE_BYTES),
-    ]
-    argv.extend(skipset.ripgrep_glob_args())
+
+    executable = [str(resolution.path), "--no-config"]
+    filters = ["--max-filesize", str(skipset.LARGE_FILE_BYTES)]
     if file_glob:
-        argv.extend(["--glob", file_glob])
-    argv.extend(["--regexp", pattern, str(root)])
-
+        filters.extend(["--glob", file_glob])
+    filters.extend(skipset.ripgrep_glob_args())
     started = time.perf_counter()
-    try:
-        proc = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=timeout_s,
+    deadline = started + timeout_s
+    result = RipgrepSearch()
+
+    def invoke(arguments: List[str], output: BinaryIO) -> None:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(executable, timeout_s)
+        command = executable + arguments
+        process = subprocess.run(
+            command,
+            stdout=output,
+            stderr=subprocess.PIPE,
+            timeout=remaining,
             check=False,
-            cwd=str(repo_root),
+            cwd=repo_root,
         )
+        if process.returncode not in (0, 1):
+            raise subprocess.CalledProcessError(
+                process.returncode, command, stderr=process.stderr
+            )
+        output.seek(0)
+
+    try:
+        explicit_file = root.is_file()
+        if explicit_file:
+            # ripgrep ignores glob filters on explicit file operands.
+            relative = root.relative_to(repo_root).as_posix()
+            matches_glob = (
+                not file_glob
+                or fnmatch.fnmatch(relative, file_glob)
+                or fnmatch.fnmatch(root.name, file_glob)
+            )
+            candidates = [str(root)] if matches_glob else []
+        else:
+            with tempfile.TemporaryFile() as listing:
+                invoke(
+                    ["--files", "--null", "--sort", "path", *filters, str(root)], listing
+                )
+                candidates = _read_rg_paths(listing, max_files + 1)
+        for batch in _rg_path_batches(candidates[:max_files]):
+            paths = [name for name in batch if _safe_rg_candidate(name, repo_root)]
+            if not paths:
+                continue
+            remaining_lines = cap + 1 - len(result.lines)
+            with tempfile.TemporaryFile() as output:
+                result.files_attempted += len(paths)
+                invoke(
+                    [
+                        "--json",
+                        "--sort",
+                        "path",
+                        "--maxdepth",
+                        "0",
+                        "--ignore-case" if explicit_file else "--smart-case",
+                        "--max-count",
+                        str(remaining_lines),
+                        "--regexp",
+                        pattern,
+                        "--",
+                        *paths,
+                    ],
+                    output,
+                )
+                _read_rg_matches(output, result, repo_root, cap)
+            if len(result.lines) > cap:
+                break
+        result.partial_file_scan = len(candidates) > result.files_attempted
     except subprocess.TimeoutExpired:
-        return RipgrepSearch(
-            ok=False,
-            error="timeout",
-            reason=f"ripgrep exceeded {timeout_s:.0f}s and was killed",
-            duration_s=round(time.perf_counter() - started, 4),
-        )
+        result.error = "timeout"
+        result.reason = f"ripgrep exceeded {timeout_s:.0f}s and was stopped"
+    except subprocess.CalledProcessError as exc:
+        result.error = "ripgrep_error"
+        result.reason = (exc.stderr or b"").decode("utf-8", errors="replace").strip()[
+            :400
+        ] or f"exit {exc.returncode}"
+        if not result.files_scanned and result.reason.removeprefix("rg: ").startswith(
+            "regex parse error"
+        ):
+            # Pattern compilation failed before the first operand was read.
+            result.files_attempted = 0
     except (OSError, ValueError) as exc:
-        return RipgrepSearch(
-            ok=False,
-            error="spawn_failed",
-            reason=f"could not run ripgrep: {type(exc).__name__}: {exc}",
-            duration_s=round(time.perf_counter() - started, 4),
-        )
-    elapsed = time.perf_counter() - started
+        result.error = "search_unavailable"
+        result.reason = f"ripgrep could not complete: {type(exc).__name__}: {exc}"
 
-    # rg exits 0 with no matches, 1 with no matches, 2 on a real error.
-    if proc.returncode not in (0, 1):
-        return RipgrepSearch(
-            ok=False,
-            error="ripgrep_error",
-            reason=(proc.stderr or "").strip()[:400] or f"exit {proc.returncode}",
-            duration_s=round(elapsed, 4),
-        )
+    result.ok = not result.error
+    result.over_cap = len(result.lines) > cap
+    result.total_is_lower_bound = result.over_cap or result.partial_file_scan
+    result.duration_s = round(time.perf_counter() - started, 4)
+    return result
 
-    lines: List[str] = []
-    files: List[str] = []
-    scanned = 0
-    for record in _iter_json_lines(proc.stdout or ""):
-        if record.get("type") != "match":
-            continue
+
+def _read_rg_paths(listing: BinaryIO, limit: int) -> List[str]:
+    """Take at most `limit` NUL-delimited paths from the spooled listing."""
+    names: List[str] = []
+    carry = b""
+    while len(names) < limit:
+        block = listing.read(64 * 1024)
+        if not block:
+            break
+        *complete, carry = (carry + block).split(b"\0")
+        names.extend(
+            os.fsdecode(name) for name in complete[: limit - len(names)] if name
+        )
+    return names
+
+
+def _rg_path_batches(paths: List[str]) -> Iterable[List[str]]:
+    """Keep argv under Win32's command length limit and bound per-call output."""
+    batch: List[str] = []
+    length = 0
+    for path in paths:
+        # Account for UTF-16 characters, separators and quoting.
+        added = (
+            len(subprocess.list2cmdline([path]).encode("utf-16-le", "surrogatepass"))
+            // 2
+            + 1
+        )
+        if batch and (len(batch) == 256 or length + added > 20_000):
+            yield batch
+            batch = []
+            length = 0
+        batch.append(path)
+        length += added
+    if batch:
+        yield batch
+
+
+def _safe_rg_candidate(path: str, root: Path) -> bool:
+    """Recheck the discovered path before giving it to ripgrep as an operand."""
+    try:
+        absolute = os.path.abspath(path)
+        resolved = os.path.normcase(os.path.realpath(absolute))
+        boundary = os.path.normcase(str(root))
+        if (
+            resolved != os.path.normcase(absolute)
+            or os.path.commonpath([resolved, boundary]) != boundary
+        ):
+            return False
+        info = os.stat(absolute, follow_symlinks=False)
+        return stat.S_ISREG(info.st_mode) and info.st_size <= skipset.LARGE_FILE_BYTES
+    except (OSError, ValueError):
+        return False
+
+
+def _read_rg_matches(
+    output: BinaryIO, result: RipgrepSearch, repo_root: Path, cap: int
+) -> None:
+    """Read bounded matches and count searches from ripgrep's summary."""
+    for record in _iter_json_lines(output):
         data = record.get("data") or {}
-        absolute = str(data.get("path") or {}).get("text") or ""
+        if record.get("type") == "summary":
+            result.files_scanned += int(data["stats"]["searches"])
+        if record.get("type") != "match" or len(result.lines) > cap:
+            continue
+        absolute = str((data.get("path") or {}).get("text") or "")
         if not absolute or not path_is_under(absolute, repo_root):
             continue
-        line_number = int((data.get("line_number") or 0) or 0)
+        line_number = int(data.get("line_number") or 0)
         body = str((data.get("lines") or {}).get("text") or "").rstrip("\r\n")
         relative = _relative(absolute, repo_root)
-        if relative not in files:
-            files.append(relative)
-        lines.append(f"{relative}:{line_number}: {body[:200]}")
-        if len(lines) > cap:
-            break
-    # rg reports files it read via a "begin"/"end" pair per file; count them so
-    # the receipt's `files_scanned` means the same thing on both engines.
-    scanned = max(len(files), 0)
-
-    over = len(lines) > cap
-    return RipgrepSearch(
-        ok=True,
-        lines=lines[: cap + 1],
-        files=files,
-        files_scanned=scanned,
-        over_cap=over,
-        total_is_lower_bound=over,
-        duration_s=round(elapsed, 4),
-    )
+        if relative not in result.files:
+            result.files.append(relative)
+        result.lines.append(f"{relative}:{line_number}: {body[:200]}")
 
 
-def _iter_json_lines(text: str):
+def _iter_json_lines(lines: Iterable[bytes]) -> Iterable[Dict[str, Any]]:
     """Parse ripgrep's JSON stream, skipping any malformed record.
 
     A truncated final line is normal when a stream is cut off, and one bad
     record must not discard the matches that came before it.
     """
-    for raw in text.splitlines():
+    for raw in lines:
         raw = raw.strip()
         if not raw:
             continue
         try:
             record = json.loads(raw)
-        except (ValueError, TypeError):
+        except (UnicodeError, ValueError, TypeError):
             continue
         if isinstance(record, dict):
             yield record

@@ -180,8 +180,7 @@ def normalize_decision(value: Any, *, rule: str = "") -> str:
     if decision is None:
         raise PolicyValidationError(
             f"unsupported policy decision {value!r}; expected one of "
-            f"{sorted(set(DECISION_ALIASES))}"
-            + (f" (rule {rule!r})" if rule else ""),
+            f"{sorted(set(DECISION_ALIASES))}" + (f" (rule {rule!r})" if rule else ""),
             rule=rule,
         )
     return decision
@@ -325,9 +324,7 @@ def _subject_from_call(call: Any) -> PolicySubject:
         command=str(argv or "").strip(),
         path=str(getter("path", "") or getter("target", "") or "").strip(),
         network_domain=str(getter("network_domain", "") or "").strip().casefold(),
-        side_effect_class=str(getter("side_effect_class", "") or "")
-        .strip()
-        .casefold(),
+        side_effect_class=str(getter("side_effect_class", "") or "").strip().casefold(),
         actor=str(getter("actor", "") or "").strip().casefold(),
     )
 
@@ -404,7 +401,9 @@ class PolicyRule:
     reason: str = ""
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "decision", normalize_decision(self.decision, rule=self.name))
+        object.__setattr__(
+            self, "decision", normalize_decision(self.decision, rule=self.name)
+        )
         layer = str(self.layer or "defaults").strip().casefold()
         if layer not in LAYERS:
             raise PolicyValidationError(
@@ -427,9 +426,7 @@ class PolicyRule:
             )
         object.__setattr__(self, "tool", self.tool.casefold())
         object.__setattr__(self, "network_domain", self.network_domain.casefold())
-        object.__setattr__(
-            self, "side_effect_class", self.side_effect_class.casefold()
-        )
+        object.__setattr__(self, "side_effect_class", self.side_effect_class.casefold())
         object.__setattr__(
             self, "command_risk", str(self.command_risk or "").strip().casefold()
         )
@@ -649,9 +646,7 @@ class PolicyRule:
             command_prefix=value.get(
                 "command_prefix", value.get("command", value.get("prefix", ""))
             ),
-            network_domain=value.get(
-                "network_domain", value.get("domain", "")
-            ),
+            network_domain=value.get("network_domain", value.get("domain", "")),
             side_effect_class=value.get(
                 "side_effect_class", value.get("side_effect", "")
             ),
@@ -720,9 +715,7 @@ def _callable_name(value: Any) -> str:
     if value is None:
         return ""
     module = getattr(value, "__module__", "")
-    qualname = getattr(value, "__qualname__", None) or getattr(
-        value, "__name__", ""
-    )
+    qualname = getattr(value, "__qualname__", None) or getattr(value, "__name__", "")
     return f"{module}.{qualname}" if module else str(qualname)
 
 
@@ -995,7 +988,9 @@ def _verify_rule(program: PolicyProgram, rule: PolicyRule) -> dict[str, Any]:
                     "example": example,
                     "decision": outcome.decision,
                     "decided_by": outcome.rule,
-                    "expected": rule.decision if should_match else "rule does not apply",
+                    "expected": rule.decision
+                    if should_match
+                    else "rule does not apply",
                     "decision_ok": decision_ok,
                     "rule_applies": rule_applies,
                     "rule_applied": outcome.rule == rule.name,
@@ -1520,10 +1515,7 @@ def hardline_floor_rules(
     status["folded"] = len(rules)
     status["available"] = bool(rules)
     if not rules:
-        status["reason"] = (
-            "no hardline pattern could be folded: "
-            f"{status['excluded']}"
-        )
+        status["reason"] = f"no hardline pattern could be folded: {status['excluded']}"
     elif status["excluded"]:
         status["reason"] = (
             f"{len(status['excluded'])} of {status['patterns_seen']} hardline "
@@ -1531,7 +1523,6 @@ def hardline_floor_rules(
             + ", ".join(row["pattern_id"] for row in status["excluded"])
         )
     return tuple(rules), status
-
 
 
 # ---------------------------------------------------------------------------
@@ -1725,9 +1716,7 @@ def resolve_tool_surface(
         # which is the whole point -- the asymmetry is declared, not
         # accidental.
         if is_denied:
-            runnable = bool(
-                declaration is not None and declaration.executable
-            )
+            runnable = bool(declaration is not None and declaration.executable)
         else:
             runnable = declaration.executable if declaration is not None else True
         if runnable:
@@ -1778,7 +1767,9 @@ def surface_violations(
     visible = set(surface.visible)
     executable = set(surface.executable)
     hidden = set(surface.hidden)
-    mutations = {str(name).strip() for name in (mutation_tools or ()) if str(name).strip()}
+    mutations = {
+        str(name).strip() for name in (mutation_tools or ()) if str(name).strip()
+    }
 
     for name in sorted(mutations & hidden):
         if name in surface.denied:
@@ -1800,8 +1791,7 @@ def surface_violations(
                 kind="denied_tool_visible",
                 tool=name,
                 detail=(
-                    "policy denied this tool and it is still in the model's "
-                    "tool list"
+                    "policy denied this tool and it is still in the model's tool list"
                 ),
             )
         )
@@ -1825,8 +1815,7 @@ def surface_violations(
                 kind="no_mutation_tool_visible",
                 tool="",
                 detail=(
-                    "no mutating tool is visible, so the agent cannot change "
-                    "any file"
+                    "no mutating tool is visible, so the agent cannot change any file"
                 ),
             )
         )
@@ -1853,6 +1842,8 @@ def untrusted_boundary_line(edge: str, source: str = "issue") -> str:
     from shared.security import _boundary_line
 
     return _boundary_line(str(edge or "").upper(), source)
+
+
 # ---------------------------------------------------------------------------
 # The shipped rules, with real examples.
 #
@@ -1889,7 +1880,7 @@ SHARED_FLOOR_RULES: tuple[dict[str, Any], ...] = (
         "name": "floor:secret-files",
         "decision": "deny",
         "layer": FLOOR_LAYER,
-"path": ".env*|*.env*",
+        "path": ".env*|*.env*",
         "reason": (
             "an environment file is the start of every exfiltration path; it "
             "is never a legitimate edit target for a coding agent"
@@ -2072,9 +2063,7 @@ PER_SESSION_RULES: tuple[dict[str, Any], ...] = (
         "side_effect_class": "workspace_write",
         "scope": "session_path",
         "reason": "the operator approved edits under src/ for this session",
-        "match": [
-            'tool=edit path="src/app.py" side_effect_class=workspace_write'
-        ],
+        "match": ['tool=edit path="src/app.py" side_effect_class=workspace_write'],
         "not_match": [
             'tool=edit path="docs/guide.md" side_effect_class=workspace_write'
         ],

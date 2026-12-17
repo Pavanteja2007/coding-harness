@@ -275,22 +275,22 @@ PROVIDERS: Tuple[Dict[str, Any], ...] = (
         "Anthropic",
         methods=("api_key",),
         priority=20,
-        default_model="claude-3-5-haiku-20241022",
+        default_model="claude-haiku-5-5",
         key_url="https://console.anthropic.com/settings/keys",
         route="anthropic",
         env_key="ANTHROPIC_API_KEY",
-        models=("claude-3-5-haiku-20241022", "claude-3-5-sonnet-20241022"),
+        models=("claude-haiku-5-5", "claude-sonnet-4-6"),
     ),
     _row(
         "gemini",
         "Google Gemini",
         methods=("api_key",),
         priority=30,
-        default_model="gemini-2.0-flash",
+        default_model="gemini-2.5-flash-lite",
         key_url="https://aistudio.google.com/app/apikey",
         route="gemini",
         env_key="GEMINI_API_KEY",
-        models=("gemini-2.0-flash", "gemini-1.5-pro"),
+        models=("gemini-2.5-flash-lite", "gemini-3.6-flash"),
     ),
     _row(
         "openrouter",
@@ -302,7 +302,7 @@ PROVIDERS: Tuple[Dict[str, Any], ...] = (
         base_url="https://openrouter.ai/api/v1",
         route="openai",
         env_key="OPENROUTER_API_KEY",
-        models=("openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet"),
+        models=("openai/gpt-4o-mini",),
         note="Hundreds of models on one key. Free tiers are often busy.",
     ),
     _row(
@@ -1348,15 +1348,15 @@ def _in_process_probe(request: Mapping[str, Any]) -> Dict[str, Any]:
         base = str(request.get("base_url") or "") or None
         secret = str(request.get("secret") or "")
         timeout_s = int(request.get("timeout_s") or _PROBE_TIMEOUT_DEFAULT_S)
-        if not secret and base and _is_local_base(base):
-            secret = "ollama"
-        target = model
-        if route and not model.startswith(f"{route}/"):
-            target = f"{route}/{model}" if model else route
+        from cli.onboard import probe_has_response
+        from runtime.model_router import format_litellm_model, transport_api_key
+
+        secret = transport_api_key(route, secret, base)
+
         kwargs: Dict[str, Any] = {
-            "model": target,
+            "model": format_litellm_model(route, model, base),
             "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
-            "max_tokens": 16,
+            "max_tokens": 64,
             "timeout": timeout_s,
         }
         if secret:
@@ -1365,16 +1365,12 @@ def _in_process_probe(request: Mapping[str, Any]) -> Dict[str, Any]:
             kwargs["api_base"] = base
         with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             response = litellm.completion(**kwargs)
-        text = ""
-        try:
-            text = str(response.choices[0].message.content or "").strip()
-        except Exception:
-            text = ""
+        has_response = probe_has_response(response)
         receipt = {
-            "ok": bool(text),
+            "ok": has_response,
             "checked": True,
-            "kind": "" if text else "empty_response",
-            "sentence": "" if text else "The endpoint answered but sent no text.",
+            "kind": "" if has_response else "empty_response",
+            "sentence": "" if has_response else "The endpoint answered but sent no text.",
         }
     except BaseException as exc:
         receipt = {

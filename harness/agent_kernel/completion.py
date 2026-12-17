@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+from shared.verification import completion_from_verification, normalize_verification
+
 from .contracts import CompletionStatus, RunResult, RunSpec
 
 Verifier = Callable[..., Any]
@@ -145,17 +147,16 @@ class CompletionPolicy:
     ) -> RunResult:
         """Finalize a finish request without treating model text as proof."""
         evidence = (
-            [dict(item) for item in (verification or {}).get("evidence", [])]
-            if verification
-            else []
+            [normalize_verification(verification)] if verification is not None else []
         )
-        if verification and isinstance(verification, Mapping):
-            evidence = [dict(verification)]
         performed = [dict(item) for item in (checks or self.checks_performed)]
         for item in performed:
             if item not in evidence:
                 evidence.append(item)
-        if not verification:
+        status = completion_from_verification(
+            verification, declared=verification is not None
+        )
+        if verification is None:
             performed.append(
                 {
                     "kind": "model_finish",
@@ -164,16 +165,8 @@ class CompletionPolicy:
                 }
             )
             evidence.extend(performed[-1:])
-            status = "completed_unverified"
         else:
-            passed = bool(
-                verification.get("target_passed", False)
-                and verification.get("regression_passed", True)
-                and not verification.get("flaky", False)
-                and not verification.get("error")
-            )
-            status = "completed_verified" if passed else "failed"
-            if not passed:
+            if status == "failed":
                 performed.append(
                     {
                         "kind": "verification_failed",
@@ -320,30 +313,7 @@ class CompletionPolicy:
 
     @staticmethod
     def _normalize_result(result: Any) -> Dict[str, Any]:
-        if isinstance(result, Mapping):
-            data = dict(result)
-            return {
-                **data,
-                "target_passed": bool(
-                    data.get("target_passed", data.get("target_test_passed", False))
-                ),
-                "regression_passed": bool(
-                    data.get("regression_passed", data.get("full_suite_passed", False))
-                ),
-                "flaky": bool(data.get("flaky", False)),
-            }
-        if isinstance(result, bool):
-            return {
-                "target_passed": result,
-                "regression_passed": result,
-                "flaky": False,
-            }
-        return {
-            "target_passed": bool(getattr(result, "target_test_passed", False)),
-            "regression_passed": bool(getattr(result, "regression_passed", False)),
-            "flaky": bool(getattr(result, "flaky", False)),
-            "raw": str(getattr(result, "raw_output", "")),
-        }
+        return normalize_verification(result)
 
 
 def _checkpoint_exists(path: str) -> bool:

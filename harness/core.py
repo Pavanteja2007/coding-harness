@@ -74,6 +74,7 @@ from harness.model_client import ModelClient
 from harness.state_machine import TaskStateMachine
 from harness.trace import TraceLogger
 from shared.types import Task, TaskResult, VerificationResult
+from shared.verification import verification_is_clean
 
 
 def _get_verify() -> Callable[..., VerificationResult]:
@@ -1388,12 +1389,7 @@ def _run_task_legacy(
                 )
                 # Early verifier exit: target + regression already confirmed
                 # mid-plan — no need to execute the remaining steps.
-                if (
-                    v is not None
-                    and v.target_test_passed
-                    and v.regression_passed
-                    and not v.flaky
-                ):
+                if verification_is_clean(v):
                     state.record_decision("target test passed before all planned steps")
                     break
                 # Step done but the fix isn't fully verified yet — pass its
@@ -1677,11 +1673,7 @@ def _run_task_legacy(
             trace.log("stop", {"reason": "wall-clock cap after final verify"})
             break
 
-        if (
-            final_v.target_test_passed
-            and final_v.regression_passed
-            and not final_v.flaky
-        ):
+        if verification_is_clean(final_v):
             diff = editor.unified_diff(str(paths.pristine), str(paths.work)) or ""
             changed = editor.changed_files(str(paths.pristine), str(paths.work))
 
@@ -2364,7 +2356,7 @@ def _agent_tests_gate(
                 "raw": (fv.raw_output or "")[-2000:],
             },
         )
-        if not fv.target_test_passed or not fv.regression_passed or fv.flaky:
+        if not verification_is_clean(fv):
             failures.append(node)
         else:
             # save the survivor for human review (deliberately OUTSIDE
@@ -3716,6 +3708,7 @@ def _with_baseline(
         flaky=v.flaky,
         raw_output=v.raw_output,
         structured_feedback=list(getattr(v, "structured_feedback", []) or []),
+        error=str(getattr(v, "error", "") or ""),
     )
 
 

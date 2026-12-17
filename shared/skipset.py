@@ -219,9 +219,7 @@ def skip_dirs_for(
     return frozenset(out)
 
 
-def skip_file_reasons(
-    name: str, size_bytes: Optional[int] = None
-) -> Tuple[str, ...]:
+def skip_file_reasons(name: str, size_bytes: Optional[int] = None) -> Tuple[str, ...]:
     """Return why a FILE is not a search candidate (empty tuple when it is).
 
     Split out so the per-file rules have one owner too, and so a receipt can
@@ -379,9 +377,7 @@ def _str_members(node: ast.AST) -> Optional[List[str]]:
         return None
     out: List[str] = []
     for element in node.elts:
-        if not isinstance(element, ast.Constant) or not isinstance(
-            element.value, str
-        ):
+        if not isinstance(element, ast.Constant) or not isinstance(element.value, str):
             return None
         out.append(element.value)
     return sorted(out)
@@ -435,7 +431,9 @@ def skip_dir_tables(
         "authority_dir_count": len(authority),
         # The authority itself counts as one; every OTHER table is a second
         # authority, whether it is a literal or built by a comprehension.
-        "independent_table_count": len(own) + len(derived) + (0 if authority_rel in own else 1),
+        "independent_table_count": len(own)
+        + len(derived)
+        + (0 if authority_rel in own else 1),
         "own_tables": {rel: len(names) for rel, names in sorted(own.items())},
         "derived_tables": derived,
         "adopters": sorted(adopters),

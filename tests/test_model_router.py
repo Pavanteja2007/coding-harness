@@ -431,6 +431,38 @@ class TestTierEndpointWiring:
         assert capture["api_base"] == "https://ctx.example/v1"
         assert capture["api_key"] == "sk-ctx"
 
+    @pytest.mark.parametrize("resilient", [False, True])
+    def test_openrouter_preserves_its_qualified_model_on_the_wire(self, monkeypatch, resilient):
+        from runtime import model_router
+
+        capture: dict = {}
+        self._fake_litellm(monkeypatch, capture)
+        config = {
+            "provider": "openai",
+            "model": "openai/gpt-4o-mini",
+            "api_base": "https://openrouter.ai/api/v1",
+            "api_key": "fixture-key",
+        }
+        if resilient:
+            config["local_first"] = False
+        set_call_context(config)
+        assert model_router.call_model([{"role": "user", "content": "x"}]) == "fake"
+        assert capture["model"] == "openrouter/openai/gpt-4o-mini"
+        assert capture["api_base"] == config["api_base"]
+
+    @pytest.mark.parametrize("resilient", [False, True])
+    def test_local_transport_accepts_an_endpoint_configured_without_a_key(
+        self, monkeypatch, resilient
+    ):
+        capture = {}
+        self._fake_litellm(monkeypatch, capture)
+        config = {"provider": "openai", "model": "local", "api_base": "http://127.0.0.1:11434/v1"}
+        if resilient:
+            config["local_first"] = False
+        set_call_context(config)
+        assert call_model([{"role": "user", "content": "x"}]) == "fake"
+        assert capture["api_key"] == "ollama"
+
     def test_call_arg_api_key_beats_tier_key(self, monkeypatch):
         from runtime import model_router
 

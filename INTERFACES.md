@@ -347,6 +347,12 @@ def call_model(
 **Until Terminal 3's router exists**, Terminal 1 should build against a stub that just calls
 one hardcoded provider directly with the same signature.
 
+The CLI's provider checks use `runtime.model_router.format_litellm_model`
+with the provider, configured model ID, and optional API base. It returns
+the SDK route while keeping the provider's own model ID intact.
+`runtime.model_router.transport_api_key` supplies the SDK placeholder for
+explicit local OpenAI-compatible endpoints with no configured key.
+
 ## Boundary 3 — Terminal 3 (runtime) calls Terminal 1 (harness)
 
 ```python
@@ -722,6 +728,203 @@ Four obligations that a consumer inherits:
    breaks isolation, not just rendering.
 
 ## Change Log
+
+### 2026-11-22 — Provider connection and inference route
+
+- Provider checks and both runtime call paths share the LiteLLM model
+  formatter so a namespaced OpenRouter model cannot lose its owner prefix.
+  The configured model and public `call_model` signature are unchanged.
+- Explicit interactive modes install the same router context as the
+  legacy question surface before invoking the kernel, including the
+  configured API base and a per-run model ledger.
+- Local OpenAI-compatible endpoints use the same request-only credential
+  placeholder during setup and inference.
+
+### 2026-11-21 — operator memory governance
+
+- `neo memory audit --repo REPO [--limit N]` reports scoped memory rows,
+  including revoked and ineligible rows, plus provenance and trust counts.
+- `neo memory revoke ID --repo REPO --reason TEXT` records an operator
+  tombstone for a decision in the selected repository. `DecisionStore.revoke`
+  accepts an optional `repo_path` scope and checks it in the same transaction
+  that writes the tombstone. Existing callers may omit that scope.
+
+### 2026-11-20 — daily-driver feature sessions and protected evidence
+
+- Repository search enforces `max_files` before either engine opens source
+  content. The file count includes searched files with zero matches. A search
+  curtailed by the file cap reports partial coverage. A search `path` selects
+  exactly one repository file or the contents of the named directory.
+
+- `run_feature_session` in `harness.agent_kernel.feature_session` is a trusted
+  host API for one operator-selected feature per session. It accepts distinct
+  workspace, external ledger and held-out suite paths, pre-recorded fingerprints,
+  feature/session IDs, a log root and optional daily configuration. It returns
+  the daily run, verification receipt and ledger transition when available.
+  Passing requires a successful independent verifier gate. The external
+  fingerprints belong to the operator.
+- The headless `neo feature run` command calls this API through the configured
+  provider. `neo feature status` audits an external ledger against the
+  operator's recorded fingerprint and renders its feature statuses.
+- `verification_held_out_fingerprint` binds the independent Docker verifier to
+  a caller-supplied pre-edit fingerprint for a pre-existing suite directory.
+  Missing evidence, mismatch, staging failure or an empty test collection
+  cannot mint completion.
+  `execution.independent_evidence.load_held_out_suite` reads a materialized
+  suite from an operator-owned directory. Pair it with `detect_tampering` and
+  the pre-recorded seal before starting edits.
+- Opt-in `skills_progressive` starts daily runs with a bounded skill catalog.
+  The typed `skill_view(name, path?)` returns a reviewed skill body or a bounded
+  text reference inside its declared support directories.
+  `paths` takes repository-relative glob patterns. A path-scoped entry can be
+  loaded after the daily engine successfully touches a matching file.
+  `requires-bins`, `requires-env`, and `requires-os` filter entries by local
+  binary availability, environment-variable presence, and OS. The progressive
+  scan also looks in project `.agents/skills` and `.claude/skills` and in
+  `~/.claude/skills`.
+- The contained `legacy_agent` alias applies its historical shell repeat cap
+  in the stepped loop. Stepped runs emit `skill_model_content` from the model
+  call boundary, separately from discovery.
+- `runtime.turn_policies.bind_pre_turn_pipeline` binds the configured run
+  limits once. Both general loops supply turn number, elapsed time, spend, and
+  cancellation to the bound guard before dialing the model.
+- `shared.platform.adapt_exact_edit` accepts source text and exact old/new
+  blocks. It preserves verbatim matches and adapts only an otherwise
+  unmatched block to the source's dominant newline convention. The kernel
+  preflight and execution workspace use it before counting matches.
+
+- 2026-11-19 (runtime recovery): restored the session tree, lineage and loop
+  complexity imports used by the durability and middleware audits. Both
+  general engines check the shared pre-turn middleware before model calls.
+  Daily delegates the clock, spend and cancellation checks to the pipeline and
+  publishes its one-shot turn-ceiling observation through the existing event
+  journal.
+
+- 2026-11-19 (daily tool discovery and stepped steering): `tool_deferral`
+  opts the daily registry into a run-scoped catalog search. The registry's
+  capability restrictions apply before indexing, and returned tools appear in
+  the next model request. `RunResult.metadata["tool_deferral"]` records
+  composition, activation and search cost. Stepped execution now consumes
+  steering after each completed tool and checks the queue before handling
+  `DONE`. Reflection budgets apply across consecutive failed turns and reset
+  on a successful tool, while the per-run counter continues. `recovery_stats`
+  and `steering_queue` carry the run receipts.
+
+- 2026-11-19 (daily-driver continuation): `SessionController.cancel()` can
+  interrupt a turn running on another thread. It targets only the active run.
+  Daily and stepped resume reject mismatched checkpoint session/run identities
+  or a supplied token that does not match. Cancellation received during final
+  verification prevents verified completion. General coding runs with no
+  declared verifier permit test authoring by default. Explicit `protected_paths`
+  still protect mutations, and declaring a verifier retains the existing default
+  test protections. The stepped adapter now applies `permission_rules` and
+  `capability_withheld` at its effect boundary, including shell-backed plugin
+  verbs. Full typed-tool parity is pending.
+- 2026-11-19 (P4 recovery): recovered the existing harness-side ledger,
+  initializer, isolation and measurement APIs from 4127c60. Daily typed tool
+  dispatch activates the read ledger for `read_before_edit` or
+  `read_before_edit_same_turn`. An armed run publishes the ledger and decisions
+  in `RunResult.metadata["read_before_edit"]` and the run journal. The registry
+  checks named source and destination paths and unified patch preimages before
+  checking revisions. The daily initializer and feature-ledger lifecycle are
+  separate pending integrations.
+
+- 2026-11-17 (memory acceptance): recovered staged P3a store, search/ranking,
+  snapshot, inbox, extraction/consolidation and governance implementations.
+  `memory.eligibility.assess_memory` is the read-time eligibility authority:
+  stale/retracted flags, changed/missing bounded source hashes and task-completion
+  assertions are excluded from reusable model context. Completion assertions
+  require fresh task verification, not a past memory. Store search/get/list
+  default to eligible rows; `include_ineligible=True` is an explicit audit-only
+  override, used by human governance/export. `read_receipt()` reports withheld
+  IDs/reasons without copying memory contents. `capture_source_hashes` produces
+  contained, bounded anchors for record producers. Stored rows are not deleted.
+  Compiled memory references retain their store IDs. `KnowledgeContext`
+  revalidates recalled IDs before each model call; withdrawal/source drift
+  forces recompilation and invalidation of model-derived conversation state.
+  Trusted task/plan context and explicit user steering survive that reset;
+  the durable transcript retains the discarded history and an invalidation
+  receipt. A frozen cache never takes precedence over memory withdrawal.
+  Conversation-journal replay treats invalidation as a new base epoch and
+  deactivates older compactions; rewind cannot resurrect withdrawn context.
+
+- 2026-11-17 (daily-driver acceptance): `shared.verification` is the pure,
+  dependency-light verifier-evidence and completion authority. It accepts
+  verifier mappings or result objects with explicit Boolean target/regression
+  fields, canonicalizes documented aliases and rejects malformed/conflicting
+  flags and bare Boolean results. Optional absent flaky defaults to False;
+  supplied flaky must be Boolean. Only `completion_from_verification` mints
+  verified completion. Kernel completion, fix translation and pure-step paths
+  delegate to this authority; error evidence is preserved. No model claim may
+  establish verification. AST audits cover the shared authority as well as
+  harness consumers, so moving a mint out of harness cannot evade the count.
+  `VerificationResult.error` is an additive optional string (default empty),
+  retained when attaching baseline metadata and reconstructed from kernel
+  evidence. Core fix gates consume the same shared evidence predicate.
+
+- 2026-11-17 (shadow follow-up): workspace secret scans distinguish syntactically
+  valid Python Name/Attribute references from credential material. Only a secret
+  assignment match whose value span exactly matches an AST load reference is
+  exempt; literals, comments, malformed Python and non-Python content retain
+  the existing guard. Exact edit fragments retain their guard. Real ripgrep
+  match paths are decoded before conversion to text; no search contract changes.
+
+- 2026-11-17 (engine integration): remove the unsafe legacy loop and register
+  `agent_step` through AgentKernel. Preserve `run_agent_legacy` as a deprecated
+  API shim to the registered contained strategy, not as a separate engine.
+  Legacy strategy/config spelling is normalized at the kernel resolver with
+  a deprecation receipt; all strategies return canonical completion statuses.
+  Both public stepped execution and the compatibility shim use kernel dispatch
+  and its single journal, including callbacks/resume. The adapter accepts an
+  injected journal bridge internally. No default-engine switch or verifier
+  widening is authorized by this migration. Scheduling/shadow consumers must
+  resolve against the live registry rather than keep a second strategy list.
+  `shared.agent_contracts` now exports `AGENT_STRATEGIES` and
+  `canonical_agent_strategy`, used by dispatch and scheduling. Recovered
+  `runtime.turn_middleware`/`turn_policies` from 4127c60; the step engine uses
+  their public pipeline for clock, spend and cancellation. Unset (`None`)
+  middleware limits remain unbounded; an explicitly supplied zero limit
+  expires immediately. Task defaults remain finite and unchanged. Cancellation
+  is rechecked after a model call so an in-flight cancel cannot become DONE.
+  Scheduling preserves zero bounds when clamping, including inherited bounds.
+  `runtime.test_protection` is recovered as the policies' dependency; its
+  presence does not mean its gate is integrated into the daily strategy.
+  `run_agent_kernel` delegates to the same public dispatcher; the historical
+  `agent_kernel_enabled` switch no longer overrides an explicitly selected
+  strategy. Optional approved plan/session context is forwarded through the
+  controller to daily strategies as well as the stepped adapter.
+
+- 2026-11-17 (trusted-read integration): configured `protected_paths` guard
+  mutations, not inspection. Catalogued read-only tools may read/search/list
+  these paths; default secret/VCS/artifact protections and explicit deny rules
+  still apply. Kernel and execution policies derive read-only status from
+  their tool catalogs, never solely from caller-provided effect metadata.
+  Workspace read resolution retains containment/symlink/size checks. No API
+  signature, completion vocabulary, engine default, or verifier gate changes.
+  Also aligned the still-active legacy adapter with the existing verifier
+  contract: missing regression evidence or explicit errors cannot verify;
+  supplied-but-invalid evidence is a failed verification, while absence of
+  any verifier remains `completed_unverified`. This is tightening, not a
+  new completion vocabulary or a claim that engine consolidation is finished.
+
+- 2026-11-17 (checkout review and startup repair): restored the already-documented
+  `shared.security.defang_untrusted_delimiters(text)` and
+  `review_issue_text(text, *, config=None)` APIs required by `shared.types.Task`.
+  Task's four dataclass fields are unchanged. Issue receipts omit payload
+  excerpts; configured modes are honored, with high/critical findings quarantined.
+  Tightened existing verifier semantics: absent regression evidence is not a pass;
+  explicit verifier errors prevent verified completion in the fix adapter and
+  survive object-result normalization. No status, signature, or engine default
+  changed. This does NOT establish a single mint site or certify P3B completion.
+  Recovered existing shared security/corpus/skip authority code from local
+  `_staging` commit 4127c60; the minimal ingress repair was replaced, not kept
+  as a parallel implementation. Fixed ignored wildcard/invalid source modes
+  through the common fail-closed parser. Recovered the dependency-free
+  `shared.policy_lang` and its command-arity data, packaged that data, and
+  recovered `memory.code_graph`'s declared shared skip-set variant. Public
+  graph query APIs are unchanged; broader walk adoption is not certified.
+  The broader branch is not merged
+  or certified. Evidence and next work: `docs/current-status-and-plan.md`.
 - 2026-10-08 (P5/W1 T5 — four developer-experience contracts, the rebindable
   keymap, redacted session sharing, and the ACP client-side services):
   **NO Boundary 0-5 signature changed. NO completion status changed. NO verifier

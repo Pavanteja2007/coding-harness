@@ -153,14 +153,14 @@ def test_what_this_does_not_establish_is_non_empty_and_names_the_scripted_model(
     assert "scripted double" in text.lower()
 
 
-def test_a_carry_without_a_published_report_is_blocked_never_pass():
+def test_a_carry_without_a_published_report_is_blocked_never_pass(tmp_path):
     """A carried rung with nothing behind it must not read as green.
 
     `logs/gates/g0_report.json` does not exist in a fresh checkout, so every
     carried row is `blocked` with a runnable remedy. If a future change makes
     these `pass` by default, this is the test that says no.
     """
-    report = L.ladder_report(Path("."), run_measured=False)
+    report = L.ladder_report(tmp_path, run_measured=False)
     for row in report["rungs"]:
         if row["mode"] == "carried" and row["number"] != 2:
             assert row["status"] != L.PASS, (
@@ -478,7 +478,12 @@ def test_rung9_reports_fail_when_a_budget_is_exceeded():
             repo_label="slow",
             skip_list=("node_modules",),
             walk_dirs_opened=147239,
-            attribution={"dominant_phase": "code_graph_build", "phases": {}},
+            attribution={
+                "dominant_phase": "code_graph_build",
+                "phases": {"code_graph_build": 36_000.0},
+                "dominant_share_pct": 100.0,
+                "explains_the_cold_number": True,
+            },
             timings=[
                 _ok_timing("startup_to_first_token", R.TARGET_STARTUP_MS),
                 _ok_timing(
@@ -494,7 +499,7 @@ def test_rung9_reports_fail_when_a_budget_is_exceeded():
     assert rung.status == L.FAIL
     assert "exceeds its budget" in rung.detail
     assert "code_graph_build" in rung.detail
-    assert "147239" in rung.measured["walk_dirs_opened"].__str__() or True
+    assert rung.measured["walk_dirs_opened"] == 147239
     # Every reported timing must carry the machine and the window.
     for doc in rung.measured["timings"]:
         assert doc["machine"]
@@ -680,6 +685,7 @@ def test_the_report_is_json_serialisable_with_every_measured_document_intact():
     report = L.ladder_report(
         Path("."),
         run_measured=True,
+        measured_only=True,
         probe8=lambda: _fake_r8(),
         probe9=lambda: R.Rung9Result(
             repo_label="control", timings=[_ok_timing("startup_to_first_token", 2000.0)]
@@ -709,7 +715,7 @@ def test_the_verdict_is_red_when_a_measured_rung_is_red():
     assert any(row["id"] == "rung_08" for row in report["blocking_failures"])
 
 
-def test_a_blocked_row_alone_does_not_make_the_verdict_red():
+def test_a_blocked_row_alone_does_not_make_the_verdict_red(tmp_path):
     """Blocked is an honest report, not a failure.
 
     The exit code follows the MEASURED verdict, so a repository with a stopped
@@ -718,9 +724,21 @@ def test_a_blocked_row_alone_does_not_make_the_verdict_red():
     ignore the gate.
     """
     report = L.ladder_report(
-        Path("."),
+        tmp_path,
+        measured_only=True,
         probe8=lambda: _fake_r8(),
-        probe9=lambda: _r9(timings=[]),
+        probe9=lambda: _r9(
+            timings=[
+                R.Timing(
+                    name="startup_to_first_token",
+                    unit="ms",
+                    samples=(),
+                    target=R.TARGET_STARTUP_MS,
+                    available=False,
+                    reason="runner unavailable",
+                )
+            ]
+        ),
         probe10=lambda: _r10(),
     )
     blocked = [r for r in report["rungs"] if r["status"] == L.BLOCKED]

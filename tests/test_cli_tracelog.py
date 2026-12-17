@@ -372,6 +372,17 @@ class TestFeedBuilder:
         assert any("suite regressed" in s for s in lines)
         assert any("final verification" in s and "PASS" in s for s in lines)
 
+    def test_run_verification_uses_test_language_and_preserves_errors(self):
+        builder = FeedBuilder("t")
+        result = {"target_passed": True, "regression_passed": True}
+        passed = builder.consume(_ev("verification", result))
+        assert passed[0].summary == "Target and regression tests passed"
+        failed = builder.consume(
+            _ev("verification", {**result, "error": "verifier exited unexpectedly"})
+        )
+        assert failed[0].summary == "verification could not finish"
+        assert failed[0].detail == "verifier exited unexpectedly"
+
     def test_step_end_ok_and_fail(self):
         b = FeedBuilder("t")
         b.consume(_ev("plan", {"plan": [{"id": 1, "description": "fix the divisor"}]}))
@@ -483,6 +494,27 @@ class TestFeedBuilder:
         entries = b.consume(_ev("some_future_kind", {"x": 1}))
         assert len(entries) == 1
         assert "unknown event" in entries[0].summary
+
+    def test_question_receipts_keep_the_feed_focused_on_actions(self):
+        b = FeedBuilder("t")
+        for kind in (
+            "capability_surface",
+            "completion_decision",
+            "context_budget",
+            "context_compiled",
+            "knowledge_bound",
+            "knowledge_close",
+            "plan_research",
+            "skill_model_content",
+            "tool_concurrency",
+            "tool_fanout",
+            "turn_recorded",
+        ):
+            assert not b.consume(_ev(kind, {}))
+        assert not b.consume(
+            _ev("model_response", {"text": '{"tool":"finish","answer":"Read app.py"}'})
+        )
+        assert b.consume(_ev("knowledge_close", {"warnings": ["write failed"]}))
 
     def test_malformed_event_never_raises(self):
         b = FeedBuilder("t")

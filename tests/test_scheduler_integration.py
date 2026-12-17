@@ -345,13 +345,14 @@ class TestWorkerSafety:
 
     def test_worker_exception_output_redacts_credentials(self):
         from runtime.worker import _safe_exception_text
+        from shared.security import REDACTED_SECRET
 
         sentinel = "sk-worker-secret-123456"
         rendered = _safe_exception_text(
             RuntimeError(f"api_key={sentinel} Bearer {sentinel}")
         )
         assert sentinel not in rendered
-        assert "[REDACTED]" in rendered
+        assert rendered.count(REDACTED_SECRET) == 2
 
     def test_two_authority_resume_matrix(self):
         assert should_resume({"resume": True}, {"status": "running"}, ["plan"])

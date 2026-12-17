@@ -25,6 +25,7 @@ from execution.sandbox import (
     _dep_image_tag,
     _docker_run_args,
 )
+from execution.walk_scope import SKIP_DIR_NAMES
 from execution.workspace_map import Workspace, discover_workspace
 
 __all__ = [
@@ -41,21 +42,13 @@ __all__ = [
     "overlay_check",
 ]
 
-#: The copy in :func:`fingerprint_check` must be bounded. This is the ONE
-#: skip authority in the package, delegated rather than re-declared -- a second
-#: table here would be the drift this repository keeps paying for.
-from execution.walk_scope import SKIP_DIR_NAMES as _SKIP_DIR_NAMES
-
-_SKIP_GLOBS: Tuple[str, ...] = (
-    *_SKIP_DIR_NAMES,
-    "*.pyc",
-    "*.pyo",
-    "__pycache__",
-    ".git",
-    ".venv",
-    "node_modules",
-    "target",
-)
+def _ignore_generated(_directory: str, names: List[str]) -> set[str]:
+    """Exclude generated directories and Python bytecode from fingerprint copies."""
+    return {
+        name
+        for name in names
+        if name in SKIP_DIR_NAMES or name.endswith((".pyc", ".pyo"))
+    }
 
 
 @dataclass(frozen=True)
@@ -121,7 +114,7 @@ def fingerprint_check(repo_path: str, sample_edit: Dict[str, str]) -> ImageFinge
         shutil.copytree(
             repo_path,
             copy_root,
-            ignore=shutil.ignore_patterns(*_SKIP_GLOBS),
+            ignore=_ignore_generated,
             symlinks=True,
             dirs_exist_ok=True,
         )
@@ -156,7 +149,7 @@ def fingerprint_moves_on_a_dependency_edit(repo_path: str, sample_edit: Dict[str
         shutil.copytree(
             repo_path,
             copy_root,
-            ignore=shutil.ignore_patterns(*_SKIP_GLOBS),
+            ignore=_ignore_generated,
             symlinks=True,
             dirs_exist_ok=True,
         )

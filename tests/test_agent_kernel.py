@@ -927,6 +927,31 @@ def test_model_gateway_respects_boundary_signature_without_double_calling(tmp_pa
     assert len(calls) == 1
 
 
+def test_model_gateway_redacts_credentials_from_provider_failure():
+    from types import SimpleNamespace
+
+    from harness.redaction import redact_text_for_journal
+
+    key = "fixture-credential-that-must-not-appear"
+    events = []
+
+    def router(messages, **kwargs):
+        raise RuntimeError(f"Provider rejected {key}")
+
+    response = ModelGateway(
+        config={"api_key": key},
+        call_fn=router,
+        trace=SimpleNamespace(log=lambda event, data: events.append((event, data))),
+    ).call([{"role": "user", "content": "hello"}])
+    assert "Provider rejected" in response.error
+    assert key not in response.error
+    assert key not in response.model_failure["detail"]
+    assert any(event == "model_recovery" for event, _ in events)
+    assert key not in str(events)
+    clipped = redact_text_for_journal(f"error {key}", secrets=(key,), cap=20)
+    assert key[:12] not in clipped
+
+
 def test_model_gateway_reads_module_level_router_usage(monkeypatch):
     from harness import deps
     from runtime import model_router
@@ -1217,7 +1242,12 @@ def test_hard_kill_and_resume_retain_pre_kill_turns_and_evidence(tmp_path):
     # it in the model's own message list.
     resumed_model = ScriptedModel([json.dumps({"tool": "finish", "answer": "resumed"})])
     kernel = _kernel(repo, tmp_path, resumed_model)
-    kernel.run(_spec(repo, run_id="kill-run"), strategy="daily", resume=True)
+    resumed = kernel.run(
+        _spec(repo, run_id="kill-run", session_id="session-kill"),
+        strategy="daily",
+        resume=True,
+    )
+    assert resumed.status == "completed_unverified", resumed.error
     resumed_prompt = "\n".join(
         item.get("content", "") for item in resumed_model.messages[0]
     )

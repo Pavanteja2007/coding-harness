@@ -11,10 +11,10 @@ does not exist fails the build. An unfalsifiable claim is not a claim.
 
 | Capability | Status | Notes | Evidence |
 |---|---|---|---|
-| `daily` as the default agent engine | Blocked | **0/10 on real bugs vs 10/10 for the legacy path it replaces** (policy denies reading a protected test). Do not cut over until SG-01 lands | `scripts/shadow_gate.py` |
+| `daily` as the default agent engine | Blocked | Fresh scripted Docker path: **10/10** after protected-read, source-guard and ripgrep repairs. Live-model quality, full integration and release certification remain outstanding | `scripts/shadow_gate.py`, `tests/test_protected_read_regression.py`, `tests/test_shadow_followup.py` |
 | `neo fix` verified bug path | Implemented | Docker sandbox, baseline, target, regression, flake gate, trace, rationale, git-native output. Measured on the `legacy_agent` path | `tests/test_e2e_run_task.py`, `tests/test_cli.py` |
 | Interactive TUI and rich REPL | Implemented | TTY entry; TUI falls back when Textual is unavailable | `tests/test_cli_tui.py`, `tests/test_tui_contract.py` |
-| General live-repository agent | Implemented | Questions, reads, edits, local commands, diff, undo, resume history | `tests/test_agent_loop.py`, `tests/test_cli_session.py` |
+| General live-repository agent | Implemented | Questions, reads, edits, sandbox commands, diff, undo, identity-checked resume | `tests/test_agent_loop.py`, `tests/test_cli_session.py`, `tests/test_engine_integration.py` |
 | Plan / Build / Explore / Review / Debug / Ask modes | Implemented | Typed kernel strategies and policy profiles | `tests/test_agent_kernel.py`, `tests/test_ceiling06_orchestration.py` |
 | Headless one-shot agent (`neo -p`, `neo -`) | Implemented | Same engine as the TUI, same journal-derived JSON contract and exit codes; piped context and read-only `/plan` `/review` `/ask` | `tests/test_ceiling16_surfaces.py` |
 | Integration entry points (`neo serve`, `neo acp`) | Implemented | Loopback agent server and ACP v1 over stdio with the exact editor configuration on first run | `tests/test_ceiling16_surfaces.py`, `tests/test_acp.py` |
@@ -60,7 +60,7 @@ does not exist fails the build. An unfalsifiable claim is not a claim.
 ## Known limitations
 
 - **The public PyPI release is 0.2.0. No version has ever been cut on GitHub.** The source is 0.3.0. The documentation describes 0.3.0 while `pip install` gives 0.2.0 — see `release-evidence.md`.
-- **The 0.3.0 default agent engine scores 0/10 on real bugs, against 10/10 for the legacy path it replaces.** This is the release blocker; see `release-verdict.md` and `known-issues.md` SG-01.
+- **The historical shadow gate measured 0/10 for daily against 10/10 for legacy.** Protected-test inspection is now repaired; a new Docker-backed score has not been measured. See `current-status-and-plan.md` and SG-01.
 - Every success figure published for Neo was measured on the `legacy_agent` path, not on the engine 0.3.0 makes default.
 - The public 0.2.0 wheel predates the `agent_sdk`, `acp`, `integrations`, `recipes`, and `extensions` payload.
 - **No live-provider evidence exists for this tree.** The available credential is rejected with HTTP 401, so no claim about any model's coding ability, real latency, or real token spend is made anywhere.
@@ -68,7 +68,7 @@ does not exist fails the build. An unfalsifiable claim is not a claim.
 - Every cost figure uses proxy price rates, not billing. Every task set is a single repetition with no confidence intervals.
 - **The real-PTY accessibility harness is untracked** (`logs/` is gitignored), so no a11y receipt in this project is reproducible from a clean clone.
 - `TERM=dumb` fails the 250 ms modal-open gate (measured 254.763 ms). `NO_COLOR` passes with 22 ms of headroom.
-- Two blockers ship on the new `daily` default path: the kernel cannot read a `protected_paths` test (SG-01), and `knowledge_enabled=False` crashes (SG-02).
+- SG-01's protected-test read denial is repaired locally. The old SG-02 sentinel report is historical; use the branch-specific audit and current regression results rather than assuming every older blocker still describes this checkout.
 - `neo doctor`'s MCP check raises `ValueError: too many values to unpack`, and the `memory` connector declares no permissions.
 - Strict-mode resume identity is bound to repository, request, revision, and run namespace; legacy checkpoints still require a fresh run.
 - LSP repair is not a complete daily-driver capability in this checkout.

@@ -87,6 +87,7 @@ import shutil
 import tempfile
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from execution.result_parsing import TestRunReport, parse_test_run
@@ -177,6 +178,7 @@ class Settings:
     max_obligations: int = DEFAULT_MAX_OBLIGATIONS
     held_out_suite: Any = None
     held_out_root: str = ""
+    held_out_fingerprint: str = ""
     held_out_cases: Tuple[Mapping[str, Any], ...] = ()
     held_out_seed: int = DEFAULT_HELD_OUT_SEED
     independent_judge: bool = False
@@ -198,7 +200,10 @@ class Settings:
         if self.independent_judge:
             return True
         return bool(
-            self.held_out_suite is not None or self.held_out_root or self.held_out_cases
+            self.held_out_suite is not None
+            or self.held_out_root
+            or self.held_out_cases
+            or self.held_out_fingerprint
         )
 
 
@@ -223,6 +228,7 @@ def resolve_settings(config: Optional[Mapping[str, Any]]) -> Settings:
         ),
         held_out_suite=data.get("verification_held_out_suite"),
         held_out_root=_text(data.get("verification_held_out_root")),
+        held_out_fingerprint=_text(data.get("verification_held_out_fingerprint")),
         held_out_cases=cases,
         held_out_seed=_int(
             data.get("verification_held_out_seed"), DEFAULT_HELD_OUT_SEED
@@ -566,6 +572,7 @@ def evaluate(
             degraded=degraded,
             target_test=target_test,
             changed_files=changed_files,
+            timeout_s=verify_timeout_s,
         )
         timings["independent_ms"] = round((time.time() - judge_started) * 1000.0, 3)
         verdicts.append(independent_gate)
@@ -955,6 +962,7 @@ def _independent_gate(
     degraded: List[str],
     target_test: Optional[str],
     changed_files: Optional[Sequence[str]],
+    timeout_s: int,
 ) -> Tuple[Optional[Dict[str, Any]], GateVerdict]:
     """Run the held-out suite in an independent context and judge the claim.
 
@@ -980,18 +988,28 @@ def _independent_gate(
         )
 
     copy_path, staging = _clean_copy_for_judge(str(repo_path))
+    if not staging or copy_path == str(repo_path):
+        return None, GateVerdict(
+            RUNG_INDEPENDENT,
+            GATE_INDEPENDENT,
+            False,
+            True,
+            "the independent judge could not prepare an isolated repository copy",
+        )
     try:
         if copy_path != str(repo_path):
             degraded.append("independent: the judge evaluated its own clean copy")
         judgment = judge_held_out(
             suite,
-            run=settings.held_out_runner or _sandbox_held_out_runner,
+            run=settings.held_out_runner
+            or partial(_sandbox_held_out_runner, timeout_s=timeout_s),
             visible_report=_summary_report(baseline_reports),
             claims={
                 "target_test": target_test,
                 "changed_files": list(changed_files or []),
             },
-            expected_fingerprint=suite.sealed_fingerprint,
+            expected_fingerprint=settings.held_out_fingerprint
+            or suite.sealed_fingerprint,
             threshold_points=settings.gap_threshold_points,
             repo_path=str(repo_path),
             clean_repo_path=copy_path,
@@ -1068,49 +1086,20 @@ def _resolve_held_out_suite(
         return None, "no held-out suite, suite root, or case list was configured"
     if not os.path.isdir(root):
         return None, f"the configured held-out suite root {root!r} is not a directory"
+    if not settings.held_out_fingerprint:
+        return None, "no pre-recorded fingerprint was supplied for the existing suite"
     try:
-        return _load_suite_from_disk(root, seed=settings.held_out_seed), ""
+        from execution.independent_evidence import load_held_out_suite
+        from shared.platform import path_is_under
+
+        if path_is_under(root, repo_path, strict=False):
+            return None, "the held-out suite must be outside the repository"
+        return load_held_out_suite(root, seed=settings.held_out_seed), ""
     except Exception as exc:
         return (
             None,
             f"the held-out suite at {root!r} is unusable: {type(exc).__name__}: {exc}",
         )
-
-
-def _load_suite_from_disk(root: str, *, seed: int) -> Any:
-    """Build a :class:`HeldOutSuite` view over an already-materialized directory.
-
-    The digests are computed from the files on disk and the suite is sealed with
-    them, so a suite edited BEFORE the judge ran is detected as tampering by the
-    judge's own fingerprint comparison — the pre-loop fingerprint has to come
-    from somewhere, and inventing a seal here is exactly as good as the
-    existing "absent fingerprint is a FAILURE" policy, not a bypass of it.
-    """
-    from execution.independent_evidence import (
-        HELD_OUT_CONFIG_NAME,
-        HELD_OUT_TEST_NAME,
-        HeldOutFile,
-        HeldOutSuite,
-        _sha256_text,
-    )
-
-    names = (HELD_OUT_TEST_NAME, HELD_OUT_CONFIG_NAME, "conftest.py")
-    missing = [name for name in names if not os.path.isfile(os.path.join(root, name))]
-    if missing:
-        raise ValueError("missing held-out file(s): " + ", ".join(missing))
-    files = tuple(
-        HeldOutFile(
-            name=name,
-            digest=_sha256_text(_read_text(os.path.join(root, name))),
-            path=os.path.join(root, name),
-        )
-        for name in sorted(names)
-    )
-    suite = HeldOutSuite(
-        root=root, seed=int(seed), files=files, concealed=False, note=""
-    )
-    suite.sealed_fingerprint = suite.fingerprint()
-    return suite
 
 
 def _read_text(path: str) -> str:
@@ -1129,10 +1118,9 @@ def _clean_copy_for_judge(repo_path: str) -> Tuple[str, str]:
     mount — an environment fault that reads exactly like a code failure and
     would send the judge chasing a defect that is not there.
 
-    Falls back to the original path with an empty staging root, which is honest
-    (the judge still runs and the caller records that it was not independent)
-    rather than a silent substitution.
+    An empty staging root tells the caller to refuse the independent rung.
     """
+    staging = ""
     try:
         from execution.independent_evidence import copy_tree
 
@@ -1140,10 +1128,12 @@ def _clean_copy_for_judge(repo_path: str) -> Tuple[str, str]:
         target = os.path.join(staging, "repo")
         return copy_tree(str(repo_path), target), staging
     except (OSError, ValueError):
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
         return str(repo_path), ""
 
 
-def _sandbox_held_out_runner(repo_path: str, suite: Any) -> Any:
+def _sandbox_held_out_runner(repo_path: str, suite: Any, *, timeout_s: int) -> Any:
     """Run the held-out suite inside the Docker sandbox against a repo copy.
 
     The suite is COPIED into the repository the judge is evaluating, because
@@ -1160,22 +1150,43 @@ def _sandbox_held_out_runner(repo_path: str, suite: Any) -> Any:
     different environment than the one the verdict describes.
     """
     from execution.independent_evidence import HELD_OUT_CONFIG_NAME
+    from execution.sandbox import DEFAULT_READONLY_SUBPATHS, execute_sandboxed
 
-    staged_rel = "_held_out"
-    staged = os.path.join(repo_path, staged_rel)
-    if os.path.isdir(staged):
-        shutil.rmtree(staged, ignore_errors=True)
-    shutil.copytree(suite.root, staged, dirs_exist_ok=True)
+    staged = tempfile.mkdtemp(prefix="_held_out_", dir=repo_path)
+    staged_rel = os.path.basename(staged)
     try:
+        from execution.independent_evidence import _sha256_text
+
+        for entry in suite.files:
+            if os.path.basename(entry.name) != entry.name:
+                raise ValueError(
+                    "Held-out file names must be local to the suite directory."
+                )
+            source = os.path.join(suite.root, entry.name)
+            if os.path.islink(source):
+                raise ValueError("Held-out files must be regular files.")
+            text = _read_text(source)
+            if _sha256_text(text) != entry.digest:
+                raise ValueError("A held-out file changed while staging the verifier.")
+            with open(
+                os.path.join(staged, entry.name), "w", encoding="utf-8", newline="\n"
+            ) as handle:
+                handle.write(text)
         command = (
-            f"python -m pytest -q -p no:cacheprovider "
-            f"-c {staged_rel}/{HELD_OUT_CONFIG_NAME} {staged_rel}"
+            f"python -I -B -m pytest -q -p no:cacheprovider "
+            f"-c {staged_rel}/{HELD_OUT_CONFIG_NAME} "
+            f"--confcutdir={staged_rel} {staged_rel}"
         )
         report: Optional[TestRunReport] = None
         for _attempt in range(2):
-            from execution.sandbox import execute_sandboxed
-
-            result = execute_sandboxed(repo_path, command, 300)
+            result = execute_sandboxed(
+                repo_path,
+                command,
+                timeout_s,
+                env={"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
+                readonly_paths=(*DEFAULT_READONLY_SUBPATHS, staged_rel),
+                purpose="verification",
+            )
             report = parse_test_run(result)
             if report.outcome != "error":
                 break

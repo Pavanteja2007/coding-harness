@@ -331,6 +331,7 @@ GLYPH_TEXT = {
     "\u2022": "bullet",
     "\u25c6": "marker",
     "\u2192": "arrow",
+    "->": "arrow",
     "\u203a": "prompt",
     "\u23f1": "timer",
     "\u25cb": "pending",

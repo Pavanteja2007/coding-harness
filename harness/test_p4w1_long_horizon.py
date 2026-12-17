@@ -914,18 +914,36 @@ class TestReadBeforeEditIsEnforcedAtTheTool:
         assert verdict.ok is True
         assert verdict.paths_checked == ()
 
-    def test_apply_patch_is_not_path_parsed_by_this_gate(self):
-        """A gate that parsed patch hunks would be a second patch parser, and
-        this repository has already paid for that class of bug."""
+    def test_apply_patch_requires_observation_of_its_preimage(self):
+        """Unified patches are subject to the same observation rule as edits."""
+        ledger = TurnReadLedger()
+        config = {"read_before_edit": True}
+        arguments = {"patch": "--- a/app.py\n+++ b/app.py\n"}
         verdict = check_read_before_edit(
             "apply_patch",
-            {"patch": "--- a/app.py\n+++ b/app.py\n"},
-            TurnReadLedger(),
-            turn=1,
+            arguments,
+            ledger,
+            turn=2,
             side_effect_class="workspace_write",
+            config=config,
+        )
+        assert not verdict.ok
+        assert verdict.paths_checked == ("app.py",)
+        ledger.note_read("app.py", turn=1)
+        assert check_read_before_edit(
+            "apply_patch", arguments, ledger, turn=2,
+            side_effect_class="workspace_write", config=config,
+        ).ok
+
+    def test_rename_checks_the_source_even_if_the_destination_was_read(self):
+        ledger = TurnReadLedger()
+        ledger.note_read("new.py", turn=1)
+        verdict = check_read_before_edit(
+            "move", {"source_path": "old.py", "destination_path": "new.py"},
+            ledger, turn=2, side_effect_class="workspace_write",
             config={"read_before_edit": True},
         )
-        assert verdict.ok is True
+        assert [refusal.path for refusal in verdict.refusals] == ["old.py"]
 
     def test_the_refusal_is_a_new_slug_not_stale_read(self):
         """The two gates answer different questions: 'is this still what I

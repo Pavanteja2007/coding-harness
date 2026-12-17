@@ -48,6 +48,7 @@ from harness.tools import (
 from harness.tools import (
     typed_tool_schemas as _canonical_schemas,
 )
+from shared.platform import adapt_exact_edit
 
 from .contracts import ToolCall
 
@@ -969,6 +970,7 @@ class ToolRegistry:
             return None
         if content is None:
             return None
+        old_string, _ = adapt_exact_edit(content, old_string, "")
         matches = content.count(old_string)
         if matches == 1:
             return None
@@ -1592,7 +1594,7 @@ def _normalize_raw_call(value: Any, allowed: set[str]) -> Dict[str, Any]:
         arguments = function.get("arguments")
     else:
         excluded = {"tool", "id", "call_id", "function", "event_id"}
-        if name not in {"mcp", "mcp_call"}:
+        if name not in {"mcp", "mcp_call", "skill_view"}:
             excluded.add("name")
         arguments = {key: item for key, item in value.items() if key not in excluded}
     if isinstance(arguments, str):

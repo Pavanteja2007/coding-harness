@@ -723,6 +723,18 @@ class TestHeldOutAcceptance:
         assert compare_scores(100.0, 95.0) == 5.0
         assert compare_scores(80.0, None) is None
 
+    def test_a_green_exit_without_collected_tests_cannot_prove_acceptance(self, tmp_path):
+        from execution.result_parsing import TestRunReport
+
+        suite = build_held_out_suite(str(tmp_path / "heldout"), [])
+        judgment = judge(
+            suite,
+            run=lambda _repo, _suite: TestRunReport(outcome=OUTCOME_PASS, exit_code=0),
+            expected_fingerprint=suite.sealed_fingerprint,
+        )
+        assert judgment.verdict == VERDICT_REJECTED
+        assert any("collected no tests" in reason for reason in judgment.reasons)
+
 
 class TestCorrectPatchCannotPassByEditingTests:
     def test_editing_the_visible_test_does_not_satisfy_the_held_out_suite(

@@ -745,8 +745,8 @@ class TestBangPreprocessing:
 # ---------------------------------------------------------------------------
 
 
-def _every_command_template() -> list:
-    """Every command file in the tree, plus the two written in Python.
+def _every_command_template(project_root: Path) -> list:
+    """Every project template produced by scaffolding and every plugin fixture.
 
     Two roots, two shapes: `.neo/commands/*.md` is a directory OF templates,
     while the fixtures nest them under a `commands/` subdirectory. The first
@@ -755,11 +755,11 @@ def _every_command_template() -> list:
     if it proved everything.
     """
     found = []
-    project = REPO / ".neo" / "commands"
+    project = project_root / ".neo" / "commands"
     if project.is_dir():
         for path in sorted(project.glob("*.md")):
             found.append(
-                (str(path.relative_to(REPO)), path.read_text(encoding="utf-8"))
+                (str(path.relative_to(project_root)), path.read_text(encoding="utf-8"))
             )
     fixtures = REPO / "tests" / "fixtures"
     if fixtures.is_dir():
@@ -779,8 +779,17 @@ class TestExistingTemplatesUnchanged:
         assert commands_mod.fill_template("a $ARGUMENTS b", "") == "a  b"
         assert commands_mod.fill_template("no slot", "x") == "no slot"
 
-    def test_every_command_template_in_the_tree_matches_fill_template(self):
-        templates = _every_command_template()
+    @pytest.fixture
+    def project(self, tmp_path, monkeypatch):
+        from cli.neoconfig import ensure_project_layout
+
+        monkeypatch.delenv("NEO_PROJECT_DIR", raising=False)
+        monkeypatch.delenv("VEX_PROJECT_DIR", raising=False)
+        ensure_project_layout(tmp_path)
+        return tmp_path
+
+    def test_every_command_template_in_the_tree_matches_fill_template(self, project):
+        templates = _every_command_template(project)
         assert len(templates) >= 2, [label for label, _ in templates]
         for label, text in templates:
             for arguments in ("", "one", "one two", '"hello world" second', "$0"):
@@ -788,10 +797,10 @@ class TestExistingTemplatesUnchanged:
                 prepared = ca.prepare(text, name="t05", arguments=arguments)
                 assert prepared.text == historical, f"{label} with {arguments!r}"
 
-    def test_the_project_command_and_the_plugin_command_are_both_covered(self):
+    def test_the_project_command_and_the_plugin_command_are_both_covered(self, project):
         # Named rather than counted, so losing either file is a named failure
         # instead of a silently smaller sample.
-        labels = {label for label, _ in _every_command_template()}
+        labels = {label for label, _ in _every_command_template(project)}
         assert any(
             label.endswith(os.path.join(".neo", "commands", "fix.md"))
             for label in labels

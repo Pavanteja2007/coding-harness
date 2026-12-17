@@ -811,14 +811,10 @@ class Decision:
                 else None
             ),
             "revoked_at": (
-                redact_secrets(self.revoked_at)
-                if self.revoked_at is not None
-                else None
+                redact_secrets(self.revoked_at) if self.revoked_at is not None else None
             ),
             "revoked_by": (
-                redact_secrets(self.revoked_by)
-                if self.revoked_by is not None
-                else None
+                redact_secrets(self.revoked_by) if self.revoked_by is not None else None
             ),
             "revoked_reason": (
                 redact_secrets(self.revoked_reason)
@@ -875,6 +871,7 @@ class DecisionStore:
         self._index_removes = 0
         self._index_failures = 0
         self._index_last_error = ""
+        self._last_read_exclusions: List[Dict[str, Any]] = []
         try:
             self._conn = _connect(self.db_path)
             with self._lock:
@@ -1322,6 +1319,7 @@ class DecisionStore:
         category: Optional[str] = None,
         durable_only: bool = True,
         include_revoked: bool = False,
+        include_ineligible: bool = False,
     ) -> List[Decision]:
         """Return ranked decisions with optional repository and metadata filters.
 
@@ -1362,6 +1360,7 @@ class DecisionStore:
             except sqlite3.DatabaseError:
                 return []
             filtered: List[sqlite3.Row] = []
+            self._last_read_exclusions = []
             for row in rows:
                 if durable_only and not bool(row["durable"]):
                     continue
@@ -1373,6 +1372,15 @@ class DecisionStore:
                     continue
                 if category_key is not None and row["category"] != category_key:
                     continue
+                if not include_ineligible:
+                    from memory.eligibility import assess_memory
+
+                    decision = assess_memory(_row_to_decision(row), repo_path)
+                    if not decision.eligible:
+                        self._last_read_exclusions.append(
+                            {"id": int(row["id"]), "reason": decision.reason}
+                        )
+                        continue
                 filtered.append(row)
             if not words:
                 filtered.sort(key=lambda row: int(row["id"]), reverse=True)
@@ -1437,6 +1445,7 @@ class DecisionStore:
         decision_id: int,
         include_undurable: bool = False,
         include_revoked: bool = False,
+        include_ineligible: bool = False,
     ) -> Optional[Decision]:
         """Return one durable, non-revoked decision by id, or ``None``."""
         if self._conn is None or self._closed:
@@ -1460,7 +1469,26 @@ class DecisionStore:
             return None
         if not include_revoked and row["revoked_at"] is not None:
             return None
-        return _row_to_decision(row)
+        decision = _row_to_decision(row)
+        if not include_ineligible:
+            from memory.eligibility import assess_memory
+
+            eligibility = assess_memory(decision)
+            if not eligibility.eligible:
+                with self._lock:
+                    self._last_read_exclusions = [
+                        {"id": row_id, "reason": eligibility.reason}
+                    ]
+                return None
+        return decision
+
+    def read_receipt(self) -> Dict[str, Any]:
+        """Report IDs and reasons excluded by the latest read, without row text."""
+        with self._lock:
+            return {
+                "excluded": [dict(item) for item in self._last_read_exclusions],
+                "excluded_count": len(self._last_read_exclusions),
+            }
 
     # -- revocation -----------------------------------------------------
 
@@ -1485,9 +1513,7 @@ class DecisionStore:
             "notifications": self._index_inserts + self._index_removes,
             "failures": self._index_failures,
             "last_error": self._index_last_error,
-            "mirrored": (
-                self._index is not None and self._index_failures == 0
-            ),
+            "mirrored": (self._index is not None and self._index_failures == 0),
             "reason": (
                 ""
                 if self._index is None
@@ -1513,15 +1539,15 @@ class DecisionStore:
         hook = getattr(target, method, None)
         if not callable(hook):
             self._index_failures += 1
-            self._index_last_error = (
-                f"the configured index has no callable {method!r}"
-            )
+            self._index_last_error = f"the configured index has no callable {method!r}"
             return False
         try:
             hook(doc_id, **kwargs)
         except Exception as exc:  # a mirror must never fail a write
             self._index_failures += 1
-            self._index_last_error = f"{method} raised {type(exc).__name__}: {exc}"[:300]
+            self._index_last_error = f"{method} raised {type(exc).__name__}: {exc}"[
+                :300
+            ]
             return False
         return True
 
@@ -1589,6 +1615,7 @@ class DecisionStore:
         actor: str = "operator",
         reason: Any = "",
         snapshot_id: Any = "",
+        repo_path: Any = None,
     ) -> Dict[str, Any]:
         """Withdraw one memory immediately, leaving an auditable tombstone.
 
@@ -1603,7 +1630,8 @@ class DecisionStore:
         only a human may REMOVE one. An agent that could revoke its own memory
         would make the recall surface unauditable by construction.
 
-        Idempotent: revoking an already-revoked row reports ``already`` and
+        When ``repo_path`` is supplied, only a decision in that scope can be
+        withdrawn. Idempotent: revoking an already-revoked row reports ``already`` and
         changes nothing. Returns a receipt; never raises.
         """
         actor_key = str(actor or "").strip().casefold()
@@ -1629,6 +1657,15 @@ class DecisionStore:
                 "decision_id": None,
                 "reason": f"{decision_id!r} is not a decision id",
             }
+        scope_valid, scope = _prepare_repo_scope(repo_path)
+        if not scope_valid or (repo_path is not None and not scope):
+            return {
+                "ok": False,
+                "revoked": False,
+                "already": False,
+                "decision_id": row_id,
+                "reason": "Invalid repository scope.",
+            }
         with self._lock:
             if self._conn is None or self._closed:
                 return {
@@ -1641,17 +1678,20 @@ class DecisionStore:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
                 row = self._conn.execute(
-                    "SELECT id, revoked_at, text FROM decisions WHERE id = ?",
+                    "SELECT id, revoked_at, text, repo_path FROM decisions WHERE id = ?",
                     (row_id,),
                 ).fetchone()
-                if row is None:
+                if row is None or (scope is not None and _repo_key(row["repo_path"]) != scope):
                     self._conn.rollback()
                     return {
                         "ok": False,
                         "revoked": False,
                         "already": False,
                         "decision_id": row_id,
-                        "reason": f"no decision with id {row_id}",
+                        "reason": (
+                            f"no decision with id {row_id} in this repository"
+                            if scope is not None else f"no decision with id {row_id}"
+                        ),
                     }
                 if row["revoked_at"] is not None:
                     self._conn.rollback()
@@ -1717,9 +1757,7 @@ class DecisionStore:
             # a revoked row makes "revocation is complete" false of the surface
             # a caller actually searches.
             "index_removed": (
-                self._counted_index_remove(row_id)
-                if self._index is not None
-                else False
+                self._counted_index_remove(row_id) if self._index is not None else False
             ),
         }
 
@@ -1766,6 +1804,7 @@ class DecisionStore:
         repo_path: Optional[str] = None,
         *,
         include_revoked: bool = False,
+        include_ineligible: bool = False,
         limit: int = 200,
     ) -> List[Decision]:
         """List this repository's memories -- the per-project listing surface.
@@ -1781,6 +1820,7 @@ class DecisionStore:
             limit=limit,
             repo_path=repo_path,
             include_revoked=include_revoked,
+            include_ineligible=include_ineligible,
         )
 
     # -- Boundary 4 ingestion -------------------------------------------

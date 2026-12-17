@@ -351,7 +351,8 @@ class TerminalTokens(Mapping[str, str]):
             background_name = _canonical_name(background) if background else ""
         style_value = self[name]
         if background_name:
-            style_value = f"on {self[background_name]}"
+            fill = f"on {self[background_name]}"
+            style_value = fill if background is True else f"{style_value} {fill}"
         parts = [*attributes, style_value]
         return " ".join(parts)
 
@@ -367,36 +368,38 @@ class ThemeDefinition:
     motion: bool = True
 
 
+WORDMARK_RAMP = ("#8D73BD", "#C6B0FF", "#F3CE8A", "#F3EDF8")
+
 _DEFAULT_COLORS = {
-    "bg_base": "#000000",
-    "bg_panel": "#0A0A0A",
-    "bg_panel_hover": "#161616",
-    "border_subtle": "#2A2A2A",
-    "border_strong": "#8A8A8A",
-    "accent_primary": "#4A0A14",
-    "accent_text": "#E8114A",
-    "accent_glow": "#FF7A93",
-    "text_primary": "#F5F5F5",
-    "text_secondary": "#8A8A8A",
-    "text_disabled": "#5A5A5A",
-    "success": "#34D399",
-    "warning": "#FBBF24",
-    "error": "#F87171",
-    "info": "#7DD3FC",
-    "pending": "#C4C4C4",
-    "selection_bg": "#4A0A14",
-    "selection_fg": "#F5F5F5",
-    "focus": "#FF7A93",
-    "hover": "#D4D4D4",
-    "pressed": "#6B1020",
-    "streaming": "#FF7A93",
-    "approval": "#FBBF24",
-    "diff_add": "#34D399",
-    "diff_delete": "#F87171",
-    "diff_hunk": "#8A8A8A",
-    "diff_meta": "#FF7A93",
-    "diff_add_bg": "#0A1510",
-    "diff_delete_bg": "#1C0A0F",
+    "bg_base": "#191525",
+    "bg_panel": "#282038",
+    "bg_panel_hover": "#34294C",
+    "border_subtle": "#55466D",
+    "border_strong": "#9B88BA",
+    "accent_primary": "#4B385F",
+    "accent_text": "#F3CE8A",
+    "accent_glow": "#C6B0FF",
+    "text_primary": "#F3EDF8",
+    "text_secondary": "#C1B3D0",
+    "text_disabled": "#AB99BD",
+    "success": "#9BCD9C",
+    "warning": "#E4CF9A",
+    "error": "#F2999A",
+    "info": "#A8C8EA",
+    "pending": "#C1B3D0",
+    "selection_bg": "#4B385F",
+    "selection_fg": "#F3EDF8",
+    "focus": "#F3CE8A",
+    "hover": "#DCD0EA",
+    "pressed": "#614C7B",
+    "streaming": "#C6B0FF",
+    "approval": "#E4CF9A",
+    "diff_add": "#9BCD9C",
+    "diff_delete": "#F2999A",
+    "diff_hunk": "#A9B1C5",
+    "diff_meta": "#B6BED5",
+    "diff_add_bg": "#1F332B",
+    "diff_delete_bg": "#3A2934",
 }
 
 _HIGH_CONTRAST_COLORS = {
@@ -431,20 +434,20 @@ _REDUCED_MOTION_COLORS = dict(_DEFAULT_COLORS)
 
 _FALLBACK_256 = {
     **_DEFAULT_COLORS,
-    "accent_primary": "#870025",
-    "accent_text": "#FF005F",
-    "accent_glow": "#FF87AF",
+    "accent_primary": "#5F5F87",
+    "accent_text": "#FFD787",
+    "accent_glow": "#D7AFFF",
     "text_primary": "#FFFFFF",
     "text_secondary": "#BFBFBF",
-    "text_disabled": "#808080",
+    "text_disabled": "#949494",
     "border_strong": "#BFBFBF",
     "info": "#5FD7FF",
     "pending": "#E0E0E0",
-    "selection_bg": "#870025",
-    "focus": "#FF87AF",
+    "selection_bg": "#5F5F87",
+    "focus": "#FFD787",
     "hover": "#FFFFFF",
-    "pressed": "#AF0037",
-    "streaming": "#FF87AF",
+    "pressed": "#875FAF",
+    "streaming": "#D7AFFF",
 }
 
 _FALLBACK_16 = {
@@ -453,9 +456,9 @@ _FALLBACK_16 = {
     "bg_panel_hover": "#1C1C1C",
     "border_subtle": "#808080",
     "border_strong": "#FFFFFF",
-    "accent_primary": "#800000",
-    "accent_text": "#FF0000",
-    "accent_glow": "#FFFFFF",
+    "accent_primary": "#800080",
+    "accent_text": "#FFFF00",
+    "accent_glow": "#FF00FF",
     "text_primary": "#FFFFFF",
     "text_secondary": "#C0C0C0",
     "text_disabled": "#808080",
@@ -464,12 +467,12 @@ _FALLBACK_16 = {
     "error": "#FF0000",
     "info": "#00FFFF",
     "pending": "#FFFFFF",
-    "selection_bg": "#800000",
+    "selection_bg": "#800080",
     "selection_fg": "#FFFFFF",
     "focus": "#FFFFFF",
     "hover": "#FFFFFF",
-    "pressed": "#800000",
-    "streaming": "#FFFFFF",
+    "pressed": "#800080",
+    "streaming": "#FF00FF",
     "approval": "#FFFF00",
     "diff_add": "#00FF00",
     "diff_delete": "#FF0000",
@@ -482,8 +485,8 @@ _FALLBACK_16 = {
 _BUILTIN_THEMES = {
     "default": ThemeDefinition(
         "default",
-        "Neo",
-        "Pitch-black surfaces with restrained crimson activity states.",
+        "Neo violet and amber",
+        "Violet work surfaces and amber keyboard actions.",
         _DEFAULT_COLORS,
     ),
     "high-contrast": ThemeDefinition(

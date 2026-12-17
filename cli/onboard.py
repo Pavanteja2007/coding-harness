@@ -73,9 +73,8 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "provider": "anthropic",
         "base_url": None,
         "models": [
-            "claude-3-5-sonnet-20241022",
-            "claude-3-5-haiku-20241022",
-            "claude-3-haiku-20240307",
+            "claude-haiku-5-5",
+            "claude-sonnet-4-6",
         ],
         "key_hint": "sk-ant-... (Anthropic API key)",
     },
@@ -84,7 +83,7 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "kind": "official",
         "provider": "gemini",
         "base_url": None,
-        "models": ["gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"],
+        "models": ["gemini-2.5-flash-lite", "gemini-3.6-flash"],
         "key_hint": "AIza... (Google AI Studio key)",
     },
     "openrouter": {
@@ -94,8 +93,6 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "base_url": "https://openrouter.ai/api/v1",
         "models": [
             "openai/gpt-4o-mini",
-            "anthropic/claude-3.5-sonnet",
-            "google/gemini-flash-1.5",
         ],
         "key_hint": "sk-or-... (OpenRouter key)",
         "env_key": "OPENROUTER_API_KEY",
@@ -149,6 +146,18 @@ PRESET_ORDER: List[str] = [
 ]
 
 SKIP_WORDS = {"/skip", "skip", "/q", "q", "quit", "exit"}
+
+
+def configured_preset(provider: Optional[str], api_base: Optional[str]) -> str:
+    """Return a picker hint for a recognized endpoint or an official provider."""
+    if api_base:
+        base = api_base.rstrip("/")
+        return next(
+            (name for name, preset in PRESETS.items() if preset.get("base_url") == base),
+            "",
+        )
+    name = provider or ""
+    return name if PRESETS.get(name, {}).get("kind") == "official" else ""
 
 
 def onboarding_disabled() -> bool:
@@ -238,17 +247,21 @@ def prompt_allowed(as_json: bool = False) -> bool:
         return False
 
 
-def litellm_model(provider: Optional[str], model: str) -> str:
-    """Return an explicit LiteLLM provider/model route.
+def litellm_model(provider: Optional[str], model: str, api_base: Optional[str] = None) -> str:
+    """Return the runtime's LiteLLM route for the provider, model and endpoint."""
+    from runtime.model_router import format_litellm_model
 
-    Router model identifiers may contain their own slash, so the only safe
-    test is whether the requested provider prefix is already present.
-    """
-    model_name = (model or "").strip()
-    provider_name = (provider or "").strip()
-    if provider_name and not model_name.startswith(f"{provider_name}/"):
-        return f"{provider_name}/{model_name}"
-    return model_name
+    return format_litellm_model(provider, model, api_base)
+
+
+def probe_has_response(response: Any) -> bool:
+    """Detect text or reasoning in a provider's single-choice test response."""
+    choices = getattr(response, "choices", None)
+    choice = choices[0] if choices else None
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None)
+    reasoning = getattr(message, "reasoning_content", None)
+    return bool((isinstance(content, str) and content.strip()) or reasoning)
 
 
 def test_credentials(
@@ -265,26 +278,25 @@ def test_credentials(
         import litellm  # lazy: offline paths work without it
     except ImportError:
         return False, "litellm is not installed (pip install neo-agent-cli)"
+    # The check runs in a worker while Textual owns the screen. The SDK's
+    # help banner otherwise writes directly into the terminal on a failure.
+    litellm.suppress_debug_info = True
+    from runtime.model_router import transport_api_key
+
     kwargs: Dict[str, Any] = {
-        "model": litellm_model(provider, model),
+        "model": litellm_model(provider, model, api_base),
         "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
-        "max_tokens": 16,
+        "max_tokens": 64,
         "timeout": timeout_s,
     }
-    request_key = api_key
-    if not request_key and _is_local_base(api_base):
-        request_key = "ollama"
+    request_key = transport_api_key(provider, api_key, api_base)
     if request_key:
         kwargs["api_key"] = request_key
     if api_base:
         kwargs["api_base"] = api_base
     try:
         resp = litellm.completion(**kwargs)
-        try:
-            text = (resp.choices[0].message.content or "").strip()
-        except Exception:
-            text = ""
-        if text:
+        if probe_has_response(resp):
             return True, ""
         return False, "endpoint answered but returned no content (retry)"
     except Exception as exc:  # auth/network/rate-limit: honest message
@@ -577,7 +589,7 @@ def run_repl_wizard(
     # TEST with one tiny live call — fail = error + retry, never save
     provider = str(preset.get("provider") or "openai")
     while True:
-        say(f"Testing {litellm_model(provider, model)} ...")
+        say(f"Testing {litellm_model(provider, model, base)} ...")
         ok, err = test(provider, model, api_key, base)
         if ok:
             break

@@ -1,5 +1,13 @@
 # Known issues
 
+**Source update, 2026-11-17:** SG-01's protected-test inspection defect is
+repaired locally across kernel policy, execution policy and workspace/search
+reads. Tests use the real daily backend and retain edit/secret denials. Fresh
+pinned-repository Docker validation exposed and repaired a computed-password
+false positive and a ripgrep decoding bug; a separate post-fix daily run passed
+10/10 tasks. This uses scripted models and does not certify cutover. The older
+findings below are historical; see the [integration audit](current-status-and-plan.md).
+
 The bug corpus. Every entry has a reproducer, so a reader can check the claim
 instead of taking it on faith.
 

@@ -204,7 +204,9 @@ def trust_tier(row: Any, *, untrusted: Optional[bool] = None) -> str:
     return "observed"
 
 
-def provenance_receipt(row: Any, *, untrusted: Optional[bool] = None) -> ProvenanceReceipt:
+def provenance_receipt(
+    row: Any, *, untrusted: Optional[bool] = None
+) -> ProvenanceReceipt:
     """Report whether one memory carries the four required provenance facts.
 
     Never raises. A row with no provenance at all is reported as missing ALL
@@ -366,14 +368,23 @@ def list_memories(
     rows: List[Any] = []
     error = ""
     try:
-        rows = list(store.list_for_repo(repo_path, include_revoked=include_revoked, limit=limit))
+        rows = list(
+            store.list_for_repo(
+                repo_path,
+                include_revoked=include_revoked,
+                include_ineligible=True,
+                limit=limit,
+            )
+        )
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"[:200]
     receipts = [provenance_receipt(row) for row in rows]
     live = [row for row in rows if not bool(_attr(row, "revoked", False))]
     return {
         "repo_path": str(repo_path or ""),
-        "rows": [row.as_dict() if hasattr(row, "as_dict") else dict(row) for row in rows],
+        "rows": [
+            row.as_dict() if hasattr(row, "as_dict") else dict(row) for row in rows
+        ],
         "count": len(rows),
         "live": len(live),
         "revoked": len(rows) - len(live),
@@ -499,7 +510,14 @@ def export_memories(
             f"unknown export format {fmt!r}; this module writes {EXPORT_FORMATS!r}"
         )
     at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    rows = list(store.list_for_repo(repo_path, include_revoked=include_revoked, limit=limit))
+    rows = list(
+        store.list_for_repo(
+            repo_path,
+            include_revoked=include_revoked,
+            include_ineligible=True,
+            limit=limit,
+        )
+    )
     receipts = [provenance_receipt(row) for row in rows]
 
     if fmt == "json":

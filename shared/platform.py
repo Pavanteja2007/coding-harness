@@ -49,6 +49,7 @@ __all__ = [
     "WINDOWS_RESERVED_NAMES",
     "CapabilityReport",
     "NewlineStyle",
+    "adapt_exact_edit",
     "capability_report",
     "detect_newline",
     "first_reserved_segment",
@@ -272,6 +273,21 @@ def write_preserving(
 def _to_crlf(text: str) -> str:
     """Return ``text`` with every line ending as CRLF."""
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+
+
+def adapt_exact_edit(text: str, old: str, new: str) -> tuple[str, str]:
+    """Adapt an unmatched exact block and its replacement to source newlines."""
+    if old in text:
+        return old, new
+    style = detect_newline(text)
+    if style.crlf and style.crlf >= max(style.lf, style.bare_cr):
+        return _to_crlf(old), _to_crlf(new)
+    if style.bare_cr > style.lf:
+        return (
+            old.replace("\r\n", "\r").replace("\n", "\r"),
+            new.replace("\r\n", "\r").replace("\n", "\r"),
+        )
+    return old, new
 
 
 def newline_report(path: PathLike, *, limit: Optional[int] = None) -> dict:

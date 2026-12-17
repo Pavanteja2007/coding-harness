@@ -711,13 +711,7 @@ def contextual_hints(
 ) -> str:
     """Return shared viewport-aware command hints for the shell footer.
 
-    The cancel affordance is non-negotiable at every width (VEX-CEILING-10).
-    A run you cannot stop is worse than a run you cannot read, so at and
-    below 62 columns — where the general hint list is trimmed to nothing —
-    the footer still names cancel. Above that width the general list is
-    used, and the cancel key is appended whenever a run is active so the
-    affordance is present in the *default* hints too, not only the
-    truncated ones.
+    The shared command guide keeps cancel available when the footer gets narrow.
     """
     if waiting and layout.width < 72:
         return "modal · esc cancel"
@@ -727,11 +721,6 @@ def contextual_hints(
         width=layout.width,
     )
     if active and "cancel" not in hints.lower():
-        return f"{hints} · ctrl+c cancel" if hints else "ctrl+c cancel"
-    if not active and layout.width <= CANCEL_AFFORDANCE_MIN_COLUMNS:
-        # Even with no run in flight the affordance stays discoverable at
-        # narrow widths, so a user who learns it at 62 columns can find it
-        # before starting the run they will need it for.
         return f"{hints} · ctrl+c cancel" if hints else "ctrl+c cancel"
     return hints
 
@@ -786,7 +775,6 @@ class PlanRail(Vertical):
         yield Static("", id="neo-side-status")
         for key in _design.SIDEBAR_SECTIONS:
             yield Static("", id=f"neo-sidebar-{key}")
-        yield Static("", id="neo-sidebar-footer")
 
     def update_content(
         self,
@@ -942,32 +930,6 @@ class PlanRail(Vertical):
             published[key] = shown
         return published
 
-    def update_footer(
-        self, value: Any = None, *, content_width: Optional[int] = None
-    ) -> int:
-        """Publish the sidebar footer (directory parent + leaf, version).
-
-        Returns the rows it published. An empty footer publishes nothing, so
-        a shell that cannot resolve a directory does not carry a blank band.
-        """
-        width = max(1, int(content_width or rail_content_width(self.size.width or 42)))
-        try:
-            node = self.query_one("#neo-sidebar-footer", Static)
-        except Exception:
-            return 0
-        if isinstance(value, _design.SidebarFooter):
-            lines = list(value.lines) if value.rendered else []
-        elif value is None:
-            lines = []
-        else:
-            lines = [str(item) for item in str(value).splitlines() if str(item).strip()]
-        text = bound_block_text(Text("\n".join(lines)), width) if lines else Text("")
-        node.update(text)
-        node.styles.display = "block" if lines else "none"
-        node.styles.margin_bottom = 0
-        return len(lines)
-
-
 class ContextPanel(Vertical):
     """Right rail for changed files, diagnostics, verification, and usage."""
 
@@ -1041,10 +1003,7 @@ class ContextPanel(Vertical):
         data = dict(snapshot or {})
         tokens = ui.active_tokens()
         width = max(1, int(content_width or rail_content_width(self.size.width or 30)))
-        task_id = str(data.get("task_id") or "").strip()
-        header = Text("CONTEXT", style=f"bold {tokens['accent_text']}")
-        if task_id:
-            header.append(f" · {task_id}", style=tokens["text_secondary"])
+        header = Text("Run details", style=f"bold {tokens['accent_text']}")
         self.query_one("#neo-context-header", Static).update(
             bound_block_text(header, width)
         )
@@ -1057,7 +1016,7 @@ class ContextPanel(Vertical):
                 for path in data.get("changed_files") or []
             ]
         files_lines: List[Text] = [
-            Text("FILES", style=f"bold {tokens['text_secondary']}")
+            Text("Files", style=f"bold {tokens['text_secondary']}")
         ]
         if normalized_changes:
             for item in normalized_changes[:5]:
@@ -1088,12 +1047,10 @@ class ContextPanel(Vertical):
                         style=tokens["text_secondary"],
                     )
                 )
-        else:
-            files_lines.append(Text("none changed", style=tokens["text_disabled"]))
 
         relevant = [str(path) for path in (data.get("relevant_files") or [])]
         relevant_lines: List[Text] = [
-            Text("RELEVANT", style=f"bold {tokens['text_secondary']}")
+            Text("Related files", style=f"bold {tokens['text_secondary']}")
         ]
         if relevant:
             for path in relevant[:4]:
@@ -1102,12 +1059,10 @@ class ContextPanel(Vertical):
                 relevant_lines.append(
                     Text(f"+{len(relevant) - 4} more", style=tokens["text_secondary"])
                 )
-        else:
-            relevant_lines.append(Text("not recorded", style=tokens["text_disabled"]))
 
         sources = data.get("sources") or []
         source_lines: List[Text] = [
-            Text("SOURCES", style=f"bold {tokens['text_secondary']}")
+            Text("Sources", style=f"bold {tokens['text_secondary']}")
         ]
         if sources:
             for item in sources[:4]:
@@ -1125,8 +1080,6 @@ class ContextPanel(Vertical):
                 source_lines.append(
                     Text(f"+{len(sources) - 4} more", style=tokens["text_secondary"])
                 )
-        else:
-            source_lines.append(Text("no cited sources", style=tokens["text_disabled"]))
 
         diagnostics = [
             item
@@ -1134,7 +1087,7 @@ class ContextPanel(Vertical):
             if isinstance(item, Mapping)
         ]
         diagnostics_lines: List[Text] = [
-            Text("DIAGNOSTICS", style=f"bold {tokens['text_secondary']}")
+            Text("Diagnostics", style=f"bold {tokens['text_secondary']}")
         ]
         if diagnostics:
             for item in diagnostics[:4]:
@@ -1158,10 +1111,6 @@ class ContextPanel(Vertical):
                         style=tokens["warning"],
                     )
                 )
-        else:
-            diagnostics_lines.append(
-                Text("none reported", style=tokens["text_disabled"])
-            )
 
         usage = data.get("usage_known") or {}
         calls_known = bool(usage.get("calls", int(data.get("model_calls") or 0) > 0))
@@ -1175,8 +1124,8 @@ class ContextPanel(Vertical):
         else:
             verification_style = tokens["pending"]
         usage_lines: List[Text] = [
-            Text("EVIDENCE + USAGE", style=f"bold {tokens['text_secondary']}"),
-            Text(f"verify {verification}", style=verification_style),
+            Text("Evidence and usage", style=f"bold {tokens['text_secondary']}"),
+            Text(f"verify {verification.replace('_', ' ')}", style=verification_style),
         ]
         calls = str(int(data.get("model_calls") or 0)) if calls_known else "unknown"
         token_count = f"{int(data.get('tokens') or 0):,}" if tokens_known else "unknown"
@@ -1204,10 +1153,10 @@ class ContextPanel(Vertical):
 
         blocks = {
             "usage": usage_lines,
-            "files": files_lines,
-            "diagnostics": diagnostics_lines,
-            "relevant": relevant_lines,
-            "sources": source_lines,
+            "files": files_lines if normalized_changes else [],
+            "diagnostics": diagnostics_lines if diagnostics else [],
+            "relevant": relevant_lines if relevant else [],
+            "sources": source_lines if sources else [],
             "legend": legend_lines if normalized_changes else [],
         }
         if rows is None:
@@ -1289,7 +1238,23 @@ class ShellFooter(Static):
         self, layout: ShellLayout, active: bool = False, waiting: bool = False
     ) -> None:
         """Render viewport-aware contextual hints."""
-        self.update(contextual_hints(layout, active=active, waiting=waiting))
+        if waiting:
+            hints = contextual_hints(layout, active=active, waiting=True)
+        elif active:
+            hints = "Ctrl+P commands   /diff changes   /cancel stop"
+            if len(hints) + 4 > layout.width:
+                hints = "/cancel   /diff   Ctrl+P"
+        else:
+            hints = "Ctrl+P commands   Ctrl+R history   Ctrl+Q quit"
+            if len(hints) + 4 > layout.width:
+                hints = "Ctrl+P   Ctrl+R   Ctrl+Q"
+        line = Text(hints, style=ui.TEXT_SECONDARY)
+        key_style = f"bold {ui.ACCENT_TEXT}"
+        for key in re.finditer(
+            r"(?<!\w)/[a-z]+|ctrl\+[a-z0-9]+|\b(?:esc|enter)\b", hints, re.IGNORECASE
+        ):
+            line.stylize(key_style, key.start(), key.end())
+        self.update(line)
 
 
 _ModalResult = TypeVar("_ModalResult")
@@ -1297,6 +1262,8 @@ _ModalResult = TypeVar("_ModalResult")
 
 class ModalFrame(ModalScreen[_ModalResult]):
     """Shared responsive sizing contract for all terminal modal screens."""
+
+    WIDTH_LIMIT: ClassVar[int | None] = None
 
     #: The last viewport this modal fitted itself to. Terminal 06
     #: measured the cost of NOT having one: `on_mount` fits once via
@@ -1348,8 +1315,9 @@ class ModalFrame(ModalScreen[_ModalResult]):
                 None,
             )
             if isinstance(box, Widget):
-                box.styles.width = layout.modal_width
-                box.styles.max_width = layout.modal_max_width
+                limit = self.WIDTH_LIMIT or layout.modal_max_width
+                box.styles.width = min(layout.modal_width, limit)
+                box.styles.max_width = min(layout.modal_max_width, limit)
         except Exception:
             return
         try:
@@ -1367,88 +1335,56 @@ class CommandPaletteFrame(ModalFrame[Optional[Dict[str, Any]]]):
 
 @dataclass(frozen=True)
 class EmptyState:
-    """First-launch hero and later-launch compact actionable startup state."""
+    """Compact orientation shown above the composer on an empty transcript."""
 
     first_launch: bool
-    version: str
     repo: Any
-    log_root: Any
-    model: str
-    width: int
+    connected: bool
+    model: str = ""
 
-    def lines(self) -> List[Any]:
-        """Render the startup state sized for the current terminal width."""
+    def lines(self, *, compact: bool = False, wide: bool = False) -> List[Text]:
+        """Render a small keyboard guide for the available workspace actions."""
         if not self.first_launch:
-            repo = Path(str(self.repo or ".")).name or str(self.repo or ".")
+            if self.connected:
+                return []
             return [
-                Text("NEO ready", style=f"bold {ui.ACCENT_TEXT}"),
-                Text("Ask, change, run, or debug this repo.", style=ui.TEXT_PRIMARY),
-                Text(
-                    f"{repo}{ui.DOT}/help · ctrl+p palette · /sessions",
-                    style=ui.TEXT_SECONDARY,
-                ),
+                Text.assemble(
+                    ("/login    ", f"bold {ui.ACCENT_TEXT}"),
+                    ("Set up a model", ui.TEXT_PRIMARY),
+                )
             ]
-        rows = ui.wordmark_lines()
-        logo_rows = (
-            [ui.gradient_text(row) for row in rows]
-            if ui._enc_ok("╔")
-            else [Text(row, style=f"bold {ui.ACCENT_TEXT}") for row in rows]
+        actions = (
+            [("/ask", "Explore code"), ("/build", "Make a change")]
+            if self.connected
+            else [("/login", "Set up a model"), ("/files", "Browse the repository")]
         )
-        tagline = (
-            Text("  the AI harness that fixes bugs ", style=ui.TEXT_SECONDARY)
-            + Text(ui.DOT, style=ui.ACCENT_TEXT)
-            + Text(" verified, not vibed", style=ui.TEXT_PRIMARY)
+        name = Path(str(self.repo or ".")).name or "this repository"
+        tokens = ui.active_tokens()
+        identity = Text(
+            " Neo ", style=tokens.style("bg_base", background="accent_glow", bold=True)
         )
-        if self.width < 64:
-            result: List[Any] = list(logo_rows)
-            result.extend([Text(""), tagline])
-            result.append(Text(f"repo {self.repo}", style=ui.TEXT_PRIMARY))
-            if self.version:
-                result.append(
-                    Text(
-                        f"neo {self.version} · model {self.model}",
-                        style=ui.TEXT_SECONDARY,
-                    )
-                )
-            return result
-        logo = Text()
-        for index, row in enumerate(logo_rows):
-            if index:
-                logo.append_text(Text("\n"))
-            logo.append_text(row)
-        gap = "  "
-        key_width = 5
-        budget = max(self.width - 26 - len(gap) - key_width - 1 - 4, 20)
-
-        def fit(value: object) -> str:
-            text = str(value)
-            return text if len(text) <= budget else "..." + text[-(budget - 3) :]
-
-        values = [
-            Text(fit(self.repo), style=f"bold {ui.TEXT_PRIMARY}"),
-            Text(fit(self.log_root), style=ui.TEXT_PRIMARY),
-            Text(fit(self.model), style=ui.ACCENT_TEXT),
-        ]
-        keys = ["repo", "logs", "model"]
-        if self.version:
-            keys.append("neo")
-            values.append(Text(fit(self.version), style=ui.TEXT_PRIMARY))
-        pad_top = max((len(logo_rows) - len(keys)) // 2, 0)
-        result = []
-        for index, logo_row in enumerate(logo_rows):
-            line = Text()
-            line.append_text(logo_row)
-            line.append(gap)
-            value_index = index - pad_top
-            if 0 <= value_index < len(keys):
-                line.append(
-                    Text(keys[value_index].rjust(key_width), style=ui.TEXT_SECONDARY)
-                )
-                line.append(" ")
-                line.append_text(values[value_index])
-            result.append(line)
-        result.extend([Text(""), tagline])
-        return result
+        primary, secondary = actions
+        primary_style = tokens.style("bg_base", background="accent_text", bold=True)
+        if compact:
+            identity.append(f"   {name}", style=ui.TEXT_SECONDARY)
+            return [identity, Text(f" {primary[0]} ", style=primary_style)]
+        workspace = Text(f"Working in {name}", style=ui.TEXT_SECONDARY)
+        if wide and self.model:
+            workspace.append("   ·   ", style=ui.TEXT_SECONDARY)
+            workspace.append(self.model, style=ui.ACCENT_TEXT)
+        main_action = Text.assemble(
+            (f" {primary[0]} ", primary_style), (f"  {primary[1]}", ui.TEXT_PRIMARY)
+        )
+        other_action = Text.assemble(
+            (f" {secondary[0]:<{len(primary[0])}} ", f"bold {ui.ACCENT_GLOW}"),
+            (f"  {secondary[1]}", ui.TEXT_SECONDARY),
+        )
+        rows = [Text("   ").join((identity, workspace)), Text()]
+        if wide:
+            rows.append(Text("   ").join((main_action, other_action)))
+        else:
+            rows.extend((main_action, other_action))
+        return rows
 
 
 @dataclass(frozen=True)
@@ -1463,23 +1399,15 @@ class LoadingState:
     elapsed_s: int
     thinking: bool
     spinner: str
-    joke: str
 
     def render(self) -> str:
         """Render the current loading state as themed markup."""
-        if self.thinking:
-            prefix = f"[neo.glow]{self.spinner}[/] " if self.spinner else ""
-            return (
-                f"{prefix}[neo.glow]{escape(self.phase)}[/] [neo.muted]{ui.DOT}[/] "
-                f"[i {ui.TEXT_SECONDARY}]{escape(self.joke)}[/] [neo.muted]{ui.DOT}[/] "
-                f"[{ui.TEXT_PRIMARY}]{self.events} events[/] [neo.muted]{ui.DOT}[/] "
-                f"[neo.accent2]{self.cost_text}[/] [neo.muted]{ui.DOT}[/] "
-                f"[{ui.TEXT_PRIMARY}]{self.elapsed_s}s[/]"
-            )
-        prefix = f"[neo.running]{self.spinner}[/] " if self.spinner else ""
+        spinner = escape(self.spinner + " ") if self.spinner else ""
+        role = "neo.glow" if self.thinking else "neo.streaming"
+        event_label = "event" if self.events == 1 else "events"
         return (
-            f"{prefix}[neo.running]{escape(self.phase)}[/] [neo.muted]{ui.DOT}[/] "
-            f"[{ui.TEXT_PRIMARY}]{self.events} events[/] [neo.muted]{ui.DOT}[/] "
+            f"[{role}]{spinner}{escape(self.phase)}[/] [neo.muted]{ui.DOT}[/] "
+            f"[{ui.TEXT_PRIMARY}]{self.events} {event_label}[/] [neo.muted]{ui.DOT}[/] "
             f"[neo.accent2]{self.cost_text}[/] [neo.muted]{ui.DOT}[/] "
             f"[{ui.TEXT_PRIMARY}]{self.elapsed_s}s[/]"
         )
@@ -1686,6 +1614,16 @@ class ResultCard:
         if not evidence and facts.get("target_passed") is not None:
             evidence = [facts]
         status = _rv.effective_terminal_status(raw_status, evidence)
+        answer = ui.strip_ansi(str(facts.get("answer") or ""))
+        if _rv.is_read_only_answer(self.mode, status, facts):
+            return Group(
+                Text("Neo", style=f"bold {ui.ACCENT_GLOW}"),
+                Markdown(answer),
+                Text.assemble(
+                    ("/trace", f"bold {ui.ACCENT_TEXT}"),
+                    (" See what ran", ui.TEXT_SECONDARY),
+                ),
+            )
         verified = _rv.status_is_verified(status)
         completed = _rv.status_is_completed(status)
         if verified:
@@ -1722,40 +1660,10 @@ class ResultCard:
             chips.append(f"{int(facts['tokens']):,} tokens")
         if facts.get("elapsed_s") is not None:
             chips.append(_rv.fmt_elapsed(facts["elapsed_s"]))
-        # Rung 10 (vacuous zero): `cost_usd is not None` is true for an
-        # UNPRICED run. `cli.cache_cost` owns the wording so the card and the
-        # `/cost` line cannot say two different things about the same run.
-        from cli.cache_cost import COST_ABSENT, is_priced_cost
-
-        if is_priced_cost(facts.get("cost_usd"), facts):
-            chips.append(ui.fmt_cost(float(facts.get("cost_usd") or 0.0)))
-        elif facts.get("model_calls"):
-            chips.append(f"{COST_ABSENT} (unpriced)")
+        if facts.get("cost_usd") is not None:
+            chips.append(ui.fmt_cost(float(facts["cost_usd"])))
         if chips:
             table.add_row(Text(" · ".join(chips), style=ui.TEXT_SECONDARY))
-        # Rung 10 (truncated): the plain card renders the producer's own note,
-        # and a card that silently omits it while the transcript shows it makes
-        # the two surfaces disagree about the same run.
-        truncation = str(facts.get("retrieval_truncation") or "")
-        if truncation:
-            table.add_row(
-                Text.assemble(
-                    ("INCOMPLETE ", f"bold {ui.WARNING}"),
-                    (ui.strip_escapes(truncation)[:400], ui.TEXT_PRIMARY),
-                )
-            )
-        # Rung 10 (absent vocabulary): read the SAME receipt the plain card
-        # renders rather than carrying a second list, because two lists of
-        # absent words drift and the drift is invisible until someone reads a
-        # card that omits a field the briefing named.
-        absent = _rv.card_absent_fields(facts)
-        if absent:
-            table.add_row(
-                Text.assemble(
-                    ("unreported ", f"bold {ui.WARNING}"),
-                    (" ".join(f"{name} {value}" for name, value in absent), ui.TEXT_SECONDARY),
-                )
-            )
         file_changes = [
             item
             for item in (facts.get("file_changes") or [])
@@ -1819,9 +1727,17 @@ class ResultCard:
         renderables: List[Any] = [
             Panel(table, title=f"summary {self.task_id}", border_style=ui.BORDER_SUBTLE)
         ]
-        answer = ui.strip_ansi(str(facts.get("answer") or ""))
         if answer:
             renderables.append(Markdown(answer))
+        if completed and (files or file_changes):
+            renderables.append(
+                Text.assemble(
+                    ("/diff", f"bold {ui.ACCENT_TEXT}"),
+                    (" Review changes     ", ui.TEXT_SECONDARY),
+                    ("/trace", f"bold {ui.ACCENT_TEXT}"),
+                    (" See what ran", ui.TEXT_SECONDARY),
+                )
+            )
         return Group(*renderables)
 
 
@@ -2592,10 +2508,14 @@ def agreement_report(app: Any, width: int = 0, height: int = 0) -> Dict[str, Any
     size_height = int(height or getattr(getattr(app, "size", None), "height", 0) or 0)
     if size_width <= 0 or size_height <= 0:
         return {"width": size_width, "height": size_height, "findings": [], "ok": False}
-    declared = _design.resolve_layout(
-        size_width, size_height, sidebar=_design.DEFAULT_SIDEBAR_MODE
-    )
     measured = measured_layout(app, size_width, size_height)
+    declared = _design.resolve_layout(
+        size_width,
+        size_height,
+        sidebar=_design.DEFAULT_SIDEBAR_MODE,
+        statusline_rows=measured.region("statusline").height,
+        announcement_rows=measured.region("announce").height,
+    )
     findings: List[Dict[str, Any]] = []
     collapsed: List[str] = []
     for name in _design.REGIONS:

@@ -24,6 +24,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
+from harness.redaction import redact_text_for_journal
 from harness.tool_errors import ModelFailure, ModelRecovery, classify_model_failure
 
 from .tools import dedupe_tool_calls, json_safe, parse_model_response
@@ -173,6 +174,7 @@ class ModelGateway:
                 cap_backoff_s=self._recovery_backoff("cap"),
                 sleep=self._sleep or time.sleep,
                 label=GATEWAY_RECOVERY_LABEL,
+                secrets=(self.config.get("api_key"),),
             )
         return self._recovery
 
@@ -255,11 +257,17 @@ class ModelGateway:
             # reclassified; it leaves the kernel exactly as it was.
             raise
         except Exception as exc:
+            secrets = (self.config.get("api_key"),)
+            failure = self._classify(exc)
+            failure["detail"] = redact_text_for_journal(
+                failure.get("detail"), where="ModelGateway.failure", secrets=secrets
+            )
+            detail = redact_text_for_journal(exc, where="ModelGateway.error", secrets=secrets)
             response = ModelResponse(
-                error=f"model failure: {exc}",
+                error=f"model failure: {detail}",
                 stop_reason=STOP_PROVIDER,
                 tool_protocol="none",
-                model_failure=self._classify(exc),
+                model_failure=failure,
             )
             self._record(response, step, effective_tools)
             return response
