@@ -12,7 +12,7 @@ permissions:
 jobs:
   auto-push:
     runs-on: ubuntu-latest
-    # Only run until Nov 30, 2026
+    # Only run until Dec 20, 2026
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule')
     
     steps:
@@ -35,8 +35,8 @@ jobs:
         run: |
           set -e
           
-          # Get files that exist in _staging but differ from main
-          DIFF_FILES=$(git diff --name-only main..origin/_staging 2>/dev/null || true)
+          # Get files that exist in _staging but differ from main (exclude this workflow file)
+          DIFF_FILES=$(git diff --name-only main..origin/_staging -- . ':!.github/workflows/auto-push.yml' 2>/dev/null || true)
           
           if [ -z "$DIFF_FILES" ]; then
             echo "No more files to push. All done!"
@@ -46,10 +46,10 @@ jobs:
           FILE_COUNT=$(echo "$DIFF_FILES" | wc -l)
           echo "Remaining files to push: $FILE_COUNT"
           
-          # If we're past Nov 30 2026, stop
+          # If we're past Dec 20 2026, stop
           CURRENT_DATE=$(date +%Y%m%d)
-          if [ "$CURRENT_DATE" -gt "20261130" ]; then
-            echo "Past deadline (Nov 30 2026), stopping."
+          if [ "$CURRENT_DATE" -gt "20261220" ]; then
+            echo "Past deadline (Dec 20 2026), stopping."
             exit 0
           fi
           
@@ -130,16 +130,18 @@ jobs:
             BATCH_FILES=()
             for (( j=START; j<END && j<${#SELECTED_ARRAY[@]}; j++ )); do
               FILE="${SELECTED_ARRAY[$j]}"
-              # Checkout this file from _staging into main
-              git checkout origin/_staging -- "$FILE" 2>/dev/null || true
+              # Checkout this file from _staging into main, or remove if deleted in _staging
+              if git cat-file -e "origin/_staging:$FILE" 2>/dev/null; then
+                git checkout origin/_staging -- "$FILE"
+                git add -- "$FILE"
+              else
+                git rm -f --ignore-unmatch -- "$FILE"
+              fi
               BATCH_FILES+=("$FILE")
             done
             IDX=$END
             
-            if [ ${#BATCH_FILES[@]} -eq 0 ]; then continue; fi
-            
-            # Stage the files
-            git add "${BATCH_FILES[@]}"
+            if [ ${#BATCH_FILES[@]} -eq 0 ] || git diff --cached --quiet; then continue; fi
             
             # Make commit message
             COMMIT_MSG=$(make_msg "${BATCH_FILES[0]}" ${#BATCH_FILES[@]})
