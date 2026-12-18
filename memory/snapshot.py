@@ -52,6 +52,7 @@ from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from memory.eligibility import assess_memory
 from memory.ranking import RankingPolicy, RankingReceipt, UsageIndex, rank_memories
 
 __all__ = [
@@ -247,8 +248,10 @@ def _field(row: Any, key: str, default: str = "") -> str:
 
 
 def _provenance(row: Any) -> Mapping[str, Any]:
-    raw = row.get("provenance") if isinstance(row, MappingABC) else getattr(
-        row, "provenance", None
+    raw = (
+        row.get("provenance")
+        if isinstance(row, MappingABC)
+        else getattr(row, "provenance", None)
     )
     return raw if isinstance(raw, MappingABC) else {}
 
@@ -352,6 +355,8 @@ class MemorySnapshot:
     ranking: Optional[RankingReceipt] = None
     store_digest: str = ""
     session_id: str = ""
+    excluded_rows: Tuple[Tuple[Any, str], ...] = ()
+    query_error: str = ""
 
     @property
     def empty(self) -> bool:
@@ -383,6 +388,10 @@ class MemorySnapshot:
         ``truncated`` (either happened).
         """
         return {
+            "excluded_rows": [
+                {"id": key, "reason": reason} for key, reason in self.excluded_rows
+            ],
+            "query_error": self.query_error,
             "digest": self.digest,
             "captured_at": self.captured_at,
             "chars": self.chars,
@@ -467,9 +476,11 @@ def capture_snapshot(
     omitted, because a snapshot that reads as complete while hiding three
     memories is the exact dishonesty this project exists to prevent.
     """
-    stamp = _now_iso() if at is None else time.strftime(
-        "%Y-%m-%dT%H:%M:%S", time.gmtime(float(at))
-    ) + "Z"
+    stamp = (
+        _now_iso()
+        if at is None
+        else time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(float(at))) + "Z"
+    )
     total_cap = (
         INJECTED_SNAPSHOT_CHARS if snapshot_chars is None else int(snapshot_chars)
     )
@@ -503,18 +514,23 @@ def capture_snapshot(
             session_id=str(session_id or ""),
         )
 
+    query_error = ""
     try:
         retrieved = store.search(str(query or ""), limit=row_limit, repo_path=repo_path)
-    except TypeError:
-        # A store whose `search` does not accept `repo_path` must degrade to
-        # an unscoped read, never to an exception -- the same tolerance
-        # mcp_server._find_duplicate applies.
-        retrieved = store.search(str(query or ""), limit=row_limit)
-    except Exception:
+    except Exception as exc:
         retrieved = []
+        query_error = f"scoped memory query failed: {type(exc).__name__}"
+    eligible = []
+    excluded = []
+    for item in retrieved or []:
+        decision = assess_memory(item, str(repo_path) if repo_path else None)
+        if decision.eligible:
+            eligible.append(item)
+        else:
+            excluded.append((_id_of(item), decision.reason))
 
     ranking = rank_memories(
-        list(retrieved or []),
+        eligible,
         usage=usage,
         policy=policy,
         at=at,
@@ -628,6 +644,8 @@ def capture_snapshot(
         ranking=ranking,
         store_digest=store_digest,
         session_id=str(session_id or ""),
+        excluded_rows=tuple(excluded),
+        query_error=query_error,
     )
 
 

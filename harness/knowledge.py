@@ -451,7 +451,7 @@ class KnowledgeContext:
                 issue_text=issue,
                 target_test=target or None,
                 lsp_manager=self._lsp,
-                use_cache=True,
+                use_cache=not force,
             )
         except Exception as exc:
             reason = f"context compile failed: {type(exc).__name__}"
@@ -466,6 +466,14 @@ class KnowledgeContext:
             self._emit("context_compile_failed", {"reason": reason})
             return dict(self._receipt)
         self._bundle = bundle
+        self._tracked_memories = {
+            str(reference["memory_id"]): str(reference.get("content") or "")
+            for section in bundle.sections
+            if section.get("included")
+            for reference in section.get("source_refs", [])
+            if reference.get("source") == "decision_memory"
+            and reference.get("memory_id") is not None
+        }
         self.stats["compiles"] += 1
         receipt = trace_receipt(bundle)
         receipt["compiled"] = True
@@ -499,6 +507,44 @@ class KnowledgeContext:
         self._emit("context_compiled", receipt)
         return dict(receipt)
 
+    def refresh_invalid_memories(
+        self, messages: Optional[Sequence[Mapping[str, Any]]] = None
+    ) -> Dict[str, Any]:
+        """Recompile if recalled rows were withdrawn or their source changed.
+
+        Replayed/rewound text from previously retired rows is invalidated too.
+        Newly recorded valid rows do not churn a frozen run's prefix.
+        """
+        tracked = dict(getattr(self, "_tracked_memories", {}))
+        retired = dict(getattr(self, "_retired_memories", {}))
+        invalid = []
+        store = self._decision_store() if tracked else None
+        for key in tracked:
+            try:
+                row = store.get(int(key)) if store is not None else None
+                if row is None or str(getattr(row, "text", "")) != tracked[key]:
+                    invalid.append(key)
+            except Exception:
+                invalid.append(key)
+        rendered = "\n".join(
+            str(item.get("content") or "") for item in (messages or [])
+        )
+        invalid.extend(
+            key for key, text in retired.items() if text and text in rendered
+        )
+        if not invalid:
+            return {"invalidated": False, "memory_ids": []}
+        retired.update({key: tracked[key] for key in invalid if key in tracked})
+        self._retired_memories = retired
+        self.compile(force=True)
+        receipt = {
+            "invalidated": True,
+            "memory_ids": sorted(set(invalid)),
+            "reason": "recalled memory withdrawn, changed or restored after invalidation",
+        }
+        self._emit("memory_context_invalidated", receipt)
+        return receipt
+
     def context_block(self, *, title: str = "Compiled repository context") -> str:
         """Return the compiled bundle as one bounded block for the model.
 
@@ -529,6 +575,17 @@ class KnowledgeContext:
             for citation in (self._bundle.citations or [])
             if isinstance(citation, Mapping)
         ]
+
+    @property
+    def progressive_skills(self) -> Any:
+        """Return the current compiled catalog when its metadata was included."""
+        if self._bundle is None or self._compiler is None:
+            return None
+        included = any(
+            section.get("name") == "skills" and section.get("included")
+            for section in self._bundle.sections
+        )
+        return self._compiler.progressive_skills if included else None
 
     def skill_receipt(self) -> Dict[str, Any]:
         """Return the skills receipt for the COMPILED bundle, or ``{}``.

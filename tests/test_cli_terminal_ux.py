@@ -43,8 +43,9 @@ def test_reduced_motion_removes_decorative_animation_but_keeps_state() -> None:
     reduced = run.line(4, reduced_motion=True)
 
     assert "model" in animated.lower() or "thinking" in animated.lower()
-    assert ui.JOKES[0] in animated
-    assert ui.JOKES[0] not in reduced
+    frame = ui.thinking_frames()[4 % len(ui.thinking_frames())]
+    assert frame in animated
+    assert frame not in reduced
     assert "thinking" in reduced.lower() or "model" in reduced.lower()
 
 
@@ -104,7 +105,7 @@ def test_input_echo_precedes_slow_session_persistence(tmp_path, monkeypatch) -> 
 
     monkeypatch.setattr(session, "save_session", slow_save)
     monkeypatch.setattr(app, "_handle_line", lambda _line: order.append("dispatch"))
-    event = SimpleNamespace(value="hello", input=SimpleNamespace(value=""))
+    event = SimpleNamespace(value="hello", input=SimpleNamespace(id="neo-input", value=""))
     app.on_input_submitted(event)
 
     assert order == ["echo", "save", "dispatch"]
@@ -442,6 +443,8 @@ async def test_the_shell_publishes_announced_transitions_as_new_output(
         app._render_run()
         await pilot.pause()
         assert "Working" in app.announcement_text()
+        assert region.styles.display == "none"
+        assert "thinking" in str(app.query_one("#neo-runline").visual)
         # 125 Hz of the same phase must not produce 125 announcements.
         before = len(spoken)
         for _ in range(5):
@@ -453,6 +456,7 @@ async def test_the_shell_publishes_announced_transitions_as_new_output(
         app._render_run()
         await pilot.pause()
         assert "Cancel requested" in app.announcement_text()
+        assert region.styles.display == "block"
         assert any("Cancel requested" in line for line in spoken)
 
         app._clear_announcement()
@@ -673,6 +677,29 @@ def test_no_long_output_surface_truncates_silently() -> None:
     from cli import a11y
 
     assert a11y.OMITTED_MARKER.startswith("... ")
+
+
+async def test_diff_detail_highlights_added_and_removed_lines(tmp_path, monkeypatch):
+    from textual.widgets import Input
+
+    from cli.tui import _TraceDetailScreen
+
+    app = _app(tmp_path)
+    diff = "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-before()\n+after()"
+    monkeypatch.setattr(app, "_current_diff", lambda: diff)
+    async with app.run_test(size=(88, 26)) as pilot:
+        await pilot.pause()
+        app.query_one("#neo-input", Input).value = "/diff detail"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, _TraceDetailScreen)
+        colors = {}
+        for line in app.screen.query_one("#trace-body").lines:
+            for segment in line._segments:
+                if segment.text in ("-", "+") and segment.style:
+                    colors[segment.text] = segment.style.bgcolor
+        assert colors.get("-") and colors.get("+")
+        assert colors["-"] != colors["+"]
 
 
 # -- text alternatives for glyphs / state codes ----------------------------
