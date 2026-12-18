@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import site
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -477,6 +478,44 @@ def test_provider_preflight_fails_closed_without_model_or_credential(monkeypatch
     assert ready["status"] == "ready"
     assert ready["credential_present"] is True
     assert "unit-placeholder-never-real" not in str(ready)
+
+
+def test_live_provider_launch_preserves_the_resolved_endpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEO_EVAL_PROVIDER_BASE_URL", "http://localhost:9876/v1")
+    launch_urls = []
+
+    def record_launch(command, *, env, **_kwargs):
+        launch_urls.append(env["NEO_EVAL_PROVIDER_BASE_URL"])
+        root = Path(command[-1])
+        (root / "live_provider.json").write_text(
+            json.dumps({"status": "completed"}), encoding="utf-8"
+        )
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(daily_driver.subprocess, "run", record_launch)
+    model = {"model": "unit-provider-model"}
+    env_result = daily_driver._run_live_provider(tmp_path / "env", model)
+    explicit_result = daily_driver._run_live_provider(
+        tmp_path / "explicit", {**model, "base_url": "http://localhost:9877/v1"}
+    )
+
+    assert env_result["status"] == explicit_result["status"] == "completed"
+    assert launch_urls == ["http://localhost:9876/v1", "http://localhost:9877/v1"]
+    assert all(url not in str(env_result) for url in launch_urls)
+
+
+def test_live_provider_preflight_blocks_before_starting_a_worker(tmp_path, monkeypatch):
+    monkeypatch.delenv("NEO_EVAL_PROVIDER_MODEL", raising=False)
+    monkeypatch.delenv("NEO_MODEL", raising=False)
+
+    def unexpected_launch(*_args, **_kwargs):
+        pytest.fail("a blocked preflight started a live provider worker")
+
+    monkeypatch.setattr(daily_driver.subprocess, "run", unexpected_launch)
+    result = daily_driver._run_live_provider(tmp_path)
+
+    assert result["status"] == "blocked"
+    assert "model is not configured" in result["reason"]
 
 
 def test_observed_comparisons_must_be_positive_and_complete(tmp_path, monkeypatch):
