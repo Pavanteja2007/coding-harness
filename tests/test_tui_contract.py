@@ -132,7 +132,6 @@ def test_live_status_diff_renderer_balances_markup():
         elapsed_s=3,
         thinking=True,
         spinner="*",
-        joke="",
     )
     render(tui._m(state.render()))
     diff_lines = ui.diff_render_lines(

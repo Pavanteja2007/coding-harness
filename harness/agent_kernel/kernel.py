@@ -10,8 +10,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from harness.config import get_config
+from shared.agent_contracts import AGENT_STRATEGIES, canonical_agent_strategy
 
-from .checkpoints import CheckpointStore
+from .checkpoints import (
+    CheckpointStore,
+    checkpoint_identity,
+    checkpoint_identity_matches,
+    is_continuation_request,
+    with_effort,
+)
 from .completion import CompletionPolicy
 from .context import ContextBuilder, SessionStore
 from .contracts import (
@@ -21,7 +28,7 @@ from .contracts import (
     RunSpec,
     SessionState,
 )
-from .events import RunEventJournal
+from .events import JournalTraceLogger, RunEventJournal
 from .gateway import ModelGateway
 from .policy import PolicyEngine
 from .strategy import (
@@ -296,14 +303,7 @@ def render_capability_note(receipt: Mapping[str, Any]) -> str:
 #: is now a REGISTERED strategy rather than an ``harness.agent_loop``
 #: special case, so there is ONE dispatch authority for a general-agent run:
 #: the kernel resolves the name and the kernel runs it.
-STRATEGY_NAMES = (
-    "agent_step",
-    "daily",
-    "verified_fix",
-    "planning",
-    "question",
-    "research",
-)
+STRATEGY_NAMES = AGENT_STRATEGIES
 
 
 class AgentKernel:
@@ -330,6 +330,7 @@ class AgentKernel:
         self.repo_path = str(repo_path or "")
         self.log_root = Path(log_root).expanduser().resolve() if log_root else None
         self.config = get_config(dict(config or {}))
+        self._explicit_protected_paths = "protected_paths" in (config or {})
         self.context_builder = context_builder
         self.model_gateway = model_gateway
         self.policy_engine = policy_engine
@@ -363,6 +364,9 @@ class AgentKernel:
         selected, source = resolve_agent_strategy(
             self.config, explicit=strategy, spec=spec
         )
+        coding_config = (
+            self.config if selected == "verified_fix" else self._coding_config(spec)
+        )
         log_root = (
             self.log_root
             or Path(self.config.get("work_subdir", "logs")).expanduser().resolve()
@@ -393,7 +397,7 @@ class AgentKernel:
                 "repo_path": spec.repository_identity,
                 "issue_text": spec.request,
                 "resumed": bool(resume),
-                "config": dict(self.config),
+                "config": dict(coding_config),
                 "run_spec": _contract_payload(spec),
             },
         )
@@ -401,6 +405,21 @@ class AgentKernel:
             "strategy_selected",
             {"strategy": selected, "source": source, "request": spec.request},
         )
+        requested = (
+            strategy
+            or self.config.get("agent_strategy")
+            or self.config.get("agent_default_strategy")
+            or spec.strategy
+        )
+        if str(requested).strip().lower() == "legacy_agent":
+            events.append(
+                "strategy_deprecated",
+                {
+                    "requested": "legacy_agent",
+                    "resolved": selected,
+                    "reason": "legacy loop removed; using contained agent_step strategy",
+                },
+            )
         # AGT-01: the effective capability surface is recorded BEFORE the run
         # starts, next to the strategy that selected it, so "it did not search"
         # is answerable from the trace alone. The same receipt rides the result
@@ -410,11 +429,15 @@ class AgentKernel:
         self.last_legacy_result = None
         try:
             if selected == "agent_step":
-                result = self._run_agent_step(spec, events, log_root, resume)
+                result = self._run_agent_step(
+                    spec, events, log_root, resume, coding_config
+                )
             elif selected == "verified_fix":
                 result = self._run_verified(spec, events, log_root, resume)
             else:
-                result = self._run_daily(spec, events, run_dir, resume, selected)
+                result = self._run_daily(
+                    spec, events, run_dir, resume, selected, coding_config
+                )
         except Exception as exc:
             result = RunResult(
                 status=CompletionStatus.FAILED,
@@ -424,6 +447,8 @@ class AgentKernel:
                 error=str(exc),
                 follow_up_needs=[str(exc)],
             )
+        finally:
+            self.active_strategy = None
         if not result.trace_path:
             result.trace_path = str(events.path)
         if not result.run_id:
@@ -439,6 +464,7 @@ class AgentKernel:
             {
                 "status": result.status,
                 "turn": result.attempts,
+                "files_touched": list(result.changed_files),
                 "error": result.error,
                 "result": result.to_dict(),
             },
@@ -468,7 +494,9 @@ class AgentKernel:
         run_dir: Path,
         resume: bool,
         selected: str,
+        config: Dict[str, Any],
     ) -> RunResult:
+        protected = config["protected_paths"]
         session_path = (
             self.log_root / safe_segment(spec.session_id) / "session.json"
             if self.log_root
@@ -484,7 +512,7 @@ class AgentKernel:
         workspace = self.workspace_journal or WorkspaceJournal(
             spec.repository_identity,
             run_dir / "pristine",
-            protected_paths=self.config.get("protected_paths", ()),
+            protected_paths=protected,
         )
         workspace.ensure_snapshot()
         gateway = self.model_gateway or ModelGateway(config=self.config)
@@ -502,14 +530,14 @@ class AgentKernel:
             rules,
             session_id=spec.session_id,
             default_action=default_action,
-            protected_paths=self.config.get("protected_paths", ()),
+            protected_paths=protected,
         )
         registry = self.tool_registry or ToolRegistry()
         if self.tool_registry is None:
             registry.restrict(_allowed_tools(selected, self.config))
         completion = self.completion_policy or CompletionPolicy(
             self.verifier,
-            config=self.config,
+            config=config,
         )
         execution_backend = None
         execution_workspace = None
@@ -517,13 +545,10 @@ class AgentKernel:
             try:
                 from execution.workspace import SafeToolBackend, Workspace
 
-                protected = self.config.get("protected_paths", ())
-                if isinstance(protected, str):
-                    protected = (protected,)
                 execution_workspace = Workspace(
                     spec.repository_identity,
                     state_dir=run_dir / "safe-workspace",
-                    protected_paths=tuple(protected or ()),
+                    protected_paths=protected,
                 )
                 execution_backend = SafeToolBackend(
                     execution_workspace,
@@ -542,7 +567,7 @@ class AgentKernel:
             build_default_handlers(
                 registry,
                 repo_path=spec.repository_identity,
-                config=self.config,
+                config=config,
                 completion=completion,
             )
         checkpoints = CheckpointStore(
@@ -567,7 +592,7 @@ class AgentKernel:
                 completion=completion,
                 events=events,
                 checkpoints=checkpoints,
-                config=self.config,
+                config=config,
                 approval_callback=self.approval_callback,
             )
         else:
@@ -580,7 +605,7 @@ class AgentKernel:
                 completion=completion,
                 events=events,
                 checkpoints=checkpoints,
-                config=self.config,
+                config=config,
                 approval_callback=self.approval_callback,
                 execution_backend=execution_backend,
             )
@@ -615,6 +640,7 @@ class AgentKernel:
         events: RunEventJournal,
         log_root: Path,
         resume: bool,
+        config: Dict[str, Any],
     ) -> RunResult:
         """Run the PURE-STEP engine (``harness.agent_loop_step.step``).
 
@@ -634,23 +660,95 @@ class AgentKernel:
         condition, which is the exact hazard ``phases/DOCTRINE.md`` §2 exists
         to prevent.
         """
-        from harness.agent_loop import run_agent_stepped
+        from harness.agent_loop import _run_agent_stepped, load_resume_history
 
         options = dict(self.strategy_options or {})
-        outcome = run_agent_stepped(
+        store = CheckpointStore(
+            events.path.parent / "checkpoint.json",
+            session_id=spec.session_id,
+            run_id=spec.run_id,
+        )
+        identity = checkpoint_identity(
+            spec.repository_identity,
+            spec.request,
+            workspace_policy=spec.workspace_policy,
+            metadata=with_effort(spec.metadata, self.config),
+            resume_namespace=spec.run_id,
+        )
+        previous = None
+        if resume:
+            previous = store.load()
+            matches = previous is not None and checkpoint_identity_matches(
+                previous, identity
+            )
+            if (
+                previous is not None
+                and not matches
+                and is_continuation_request(spec.request)
+            ):
+                matches = checkpoint_identity_matches(
+                    previous, identity, allow_request_alias=True
+                )
+                if matches:
+                    identity["request_identity"] = previous.request_identity
+            if (
+                not matches
+                or previous.session_id != spec.session_id
+                or previous.run_id != spec.run_id
+                or (spec.resume_token and previous.resume_token != spec.resume_token)
+            ):
+                completion = self.completion_policy or CompletionPolicy(
+                    self.verifier, config=self.config
+                )
+                return completion.blocked(
+                    spec,
+                    "resume checkpoint identity mismatch",
+                    trace_path=str(events.path),
+                    checkpoint_path=str(store.path),
+                )
+
+        def bind(toolbox: Any) -> None:
+            toolbox._spec = spec
+            self.active_strategy = toolbox
+
+        outcome = _run_agent_stepped(
             request=spec.request,
-            repo_path=spec.repository_path,
-            config=self.config,
+            repo_path=spec.repository_identity,
+            config=config,
             log_root=log_root,
             task_id=spec.run_id,
             approve_fn=options.get("approval_callback"),
-            on_event=self.on_event,
-            resume_history=str(options.get("resume_history", "")) if resume else "",
+            on_event=None,
+            resume_history=(
+                str(options.get("resume_history") or "")
+                or load_resume_history(spec.run_id, log_root)
+            )
+            if resume
+            else "",
+            plan_guidance=str(options.get("plan_guidance") or ""),
+            session_context=options.get("session_context"),
+            _trace=JournalTraceLogger(events),
+            _resume=resume,
+            _on_toolbox=bind,
         )
         payload = dict(outcome)
+        if previous is not None:
+            payload["files_touched"] = list(
+                dict.fromkeys(
+                    list(previous.agent_owned_changes)
+                    + list(payload.get("files_touched") or [])
+                )
+            )
         raw = str(payload.get("status") or "")
         status = raw if raw in RUN_STATUSES else CompletionStatus.FAILED.value
         self.last_legacy_result = payload
+        store.make_checkpoint(
+            last_event_sequence=events.last_sequence,
+            agent_owned_changes=list(payload.get("files_touched") or []),
+            spend=float(payload.get("cost_usd") or 0.0),
+            turn_id=spec.turn_id,
+            identity=identity,
+        )
         return RunResult(
             status=status,
             run_id=spec.run_id,
@@ -659,11 +757,42 @@ class AgentKernel:
             answer=str(payload.get("answer") or ""),
             diff=str(payload.get("diff") or ""),
             changed_files=list(payload.get("files_touched") or []),
+            verification_evidence=(
+                [dict(payload["verification"])]
+                if isinstance(payload.get("verification"), Mapping)
+                else []
+            ),
+            checkpoint_path=str(store.path),
+            resume_availability="available",
             cost=float(payload.get("cost_usd") or 0.0),
+            attempts=int(payload.get("attempts") or 1),
             model_calls=list(payload.get("model_calls") or []),
-            error=str(payload.get("error") or "") or None,
+            error=str(
+                payload.get("error")
+                or (
+                    payload.get("end_reason", "")
+                    if status in {"failed", "timeout", "cancelled"}
+                    else ""
+                )
+            )
+            or None,
             metadata={"agent_step": payload},
         )
+
+    def _coding_config(self, spec: RunSpec) -> Dict[str, Any]:
+        config = dict(self.config)
+        policy = spec.verification_policy
+        config["target_test"] = policy.get("target_test", config.get("target_test"))
+        config["test_command"] = policy.get(
+            "test_command", policy.get("command", config.get("test_command"))
+        )
+        paths = config.get("protected_paths") or ()
+        if not self._explicit_protected_paths and not (
+            config["target_test"] or config["test_command"]
+        ):
+            paths = ()
+        config["protected_paths"] = (paths,) if isinstance(paths, str) else tuple(paths)
+        return config
 
     def _run_verified(
         self,
@@ -712,8 +841,9 @@ class SessionController:
         self.session_id = str(session_id or new_session_id())
         self.kernels: Dict[str, AgentKernel] = {}
         self._lock = threading.RLock()
+        self._active_lock = threading.Lock()
         self._closed = False
-        self._active_run_id = ""
+        self._active_run: Optional[tuple[str, AgentKernel]] = None
         self._store: Optional[SessionStore] = None
 
     def start(self) -> SessionState:
@@ -761,6 +891,23 @@ class SessionController:
                 strategy if strategy not in (None, "") else merged.get("agent_strategy")
             )
             selected = _strategy_name(requested or "daily")
+            options = dict(strategy_options or {})
+            metadata = {"config": _json_safe(merged)}
+            metadata.update(
+                _json_safe(
+                    {
+                        key: options[key]
+                        for key in (
+                            "plan_guidance",
+                            "resume_history",
+                            "session_context_receipt",
+                        )
+                        if options.get(key)
+                    }
+                )
+            )
+            if options.get("session_context_text"):
+                metadata["session_context"] = str(options["session_context_text"])
             spec = RunSpec(
                 session_id=self.session_id,
                 run_id=selected_run,
@@ -770,14 +917,15 @@ class SessionController:
                 workspace_policy=dict(merged.get("workspace_policy", {})),
                 verification_policy=dict(merged.get("verification_policy", {})),
                 resume_token=resume_token,
-                metadata={"config": _json_safe(merged)},
+                metadata=metadata,
             )
-            self._active_run_id = selected_run
             kernel = self._kernel(
                 spec,
                 config=merged,
                 strategy_options=dict(strategy_options or {}),
             )
+            with self._active_lock:
+                self._active_run = (selected_run, kernel)
             try:
                 return kernel.run(
                     spec,
@@ -785,16 +933,19 @@ class SessionController:
                     resume=resume,
                 )
             finally:
-                self._active_run_id = ""
+                with self._active_lock:
+                    self._active_run = None
 
     run = run_turn
 
     def cancel(self, run_id: Optional[str] = None) -> bool:
-        """Request cancellation for one retained run in this session."""
-        with self._lock:
-            selected = run_id or self._active_run_id
-            kernel = self.kernels.get(selected)
-            return bool(kernel.cancel(selected)) if kernel is not None else False
+        """Request cancellation for the active run without waiting for its turn."""
+        with self._active_lock:
+            active = self._active_run
+        if active is None:
+            return False
+        active_id, kernel = active
+        return (not run_id or run_id == active_id) and kernel.cancel(active_id)
 
     def resume(self, run_id: str, request: str = "", **kwargs: Any) -> RunResult:
         """Resume a run in this session using its stored checkpoint."""
@@ -882,21 +1033,7 @@ def safe_segment(value: Any) -> str:
 
 
 def _strategy_name(value: Any) -> str:
-    name = str(value or "daily").strip().lower()
-    aliases = {
-        "fix": "verified_fix",
-        "verified": "verified_fix",
-        "daily_coding": "daily",
-        "question_research": "question",
-        "build": "daily",
-        "explore": "research",
-        "review": "question",
-        "ask": "question",
-    }
-    name = aliases.get(name, name)
-    if name not in STRATEGY_NAMES:
-        raise ValueError(f"unknown agent strategy: {name}")
-    return name
+    return canonical_agent_strategy(value)
 
 
 def resolve_agent_strategy(
@@ -937,6 +1074,13 @@ def _allowed_tools(
 
 
 def _archive_fresh_run(run_dir: Path, run_id: str) -> None:
+    # A producer can enqueue steering before the consumer starts. Such an
+    # inbox is part of this run, not evidence of a previous run to archive.
+    if not any(
+        (run_dir / name).exists()
+        for name in ("trace.jsonl", "checkpoint.json", "state.json")
+    ):
+        return
     if not run_dir.exists():
         return
     archive = run_dir.with_name(
