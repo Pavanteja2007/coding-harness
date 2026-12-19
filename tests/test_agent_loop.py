@@ -20,15 +20,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-# R2-04: an unqualified `run_agent` now dispatches to the kernel resolver's own
-# `daily` default. THIS SUITE unit-tests the LEGACY engine — the
-# `{"tool": ...}` reply protocol, the `orig/` undo store, the FETCH / MCP /
-# plugin verbs, the live BASH session, and the legacy `kind`-named trace rows,
-# none of which exist on the daily strategy — so it asks for the compatibility
-# engine BY NAME. That is the documented contract: `legacy_agent` is reachable
-# only by explicit request. The unqualified default itself is pinned
-# separately in tests/test_ceiling_r2_04_daily_default.py, so pinning it here
-# cannot hide a regression in the default.
+# The historical spelling exercises the compatibility shim to `agent_step`.
+# It preserves the JSON tool protocol and undo store, with shell execution
+# injected through the sandbox boundary. The removed loop is never loaded.
+# The unqualified daily default is pinned separately.
 LEGACY_AGENT_CONFIG = {"agent_strategy": "legacy_agent"}
 
 
@@ -80,14 +75,17 @@ def _run(request, repo, replies, config=None, **kw):
 def _assert_completion(out):
     """Assert the honest completion contract for an agent result.
 
-    A run with clean verifier evidence reports the historical ``success``
-    word. A run whose only completion signal is the model's own DONE reports
-    ``completed_unverified`` — never ``success`` — because a model asking to
-    stop is a request, not proof. Both directions are asserted so a test can
-    never pass while an unverified run is dressed up as a success.
+    Only clean target and regression evidence may produce verified completion.
+    A model's DONE alone produces completed_unverified.
     """
-    verified = bool(out.get("verification"))
-    expected = "success" if verified else "completed_unverified"
+    evidence = out.get("verification") or {}
+    verified = (
+        evidence.get("target_passed") is True
+        and evidence.get("regression_passed") is True
+        and not evidence.get("flaky")
+        and not evidence.get("error")
+    )
+    expected = "completed_verified" if verified else "completed_unverified"
     assert out["status"] == expected, (out.get("status"), expected)
     if not verified:
         assert out["status"] != "success"
@@ -502,8 +500,8 @@ class TestRunAgent:
             )
         finally:
             deps.reset_overrides()
-        assert out["status"] == "failed"
-        assert "abort" in out["answer"].lower()
+        assert out["status"] == "cancelled"
+        assert "abort" in out["error"].lower()
 
     def test_traversal_refused(self, repo, tmp_path):
         out = _run(
@@ -1068,6 +1066,15 @@ class TestAgentResumeHistory:
         from harness import deps
         from harness.agent_loop import run_agent
 
+        # Resume requires a matching durable checkpoint; arbitrary history
+        # cannot establish the identity of an interrupted task.
+        _run(
+            "inspect",
+            repo,
+            ['{"tool":"done","answer":"first"}'],
+            log_root=tmp_path / "logs",
+            task_id="agent-resume-2",
+        )
         seen = []
 
         class Capturing(Scripted):
@@ -1078,7 +1085,7 @@ class TestAgentResumeHistory:
         deps.set_call_model(Capturing(['{"tool": "done", "answer": "ok"}']))
         try:
             out = run_agent(
-                request="continue the fix",
+                request="continue",
                 repo_path=str(repo),
                 config={
                     **LEGACY_AGENT_CONFIG,

@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 from urllib.parse import urlparse
 
+from harness.tools import typed_tool_spec
 from shared.approval import (
     APPROVAL_SCOPES,
     CONTAINMENT_AXIS,
@@ -127,10 +128,22 @@ def _protected_path_reason(path: Any, patterns: Iterable[str]) -> str:
 
 
 def protected_call_reason(call: ToolCall, extra_patterns: Iterable[str] = ()) -> str:
-    """Return a terminal refusal reason for infrastructure or secret targets."""
+    """Refuse secret access and protected mutations for a validated tool call.
+
+    Configured patterns protect writes. Only catalogued read-only operations
+    may inspect them; built-in secret/infrastructure guards apply to all calls.
+    Caller-provided effect metadata alone cannot grant read access.
+    """
     configured = tuple(
         str(item).replace("\\", "/").lower() for item in extra_patterns or ()
     )
+    spec = typed_tool_spec(call.tool)
+    if (
+        spec is not None
+        and spec.side_effect_class == "read_only"
+        and call.side_effect_class == "read_only"
+    ):
+        configured = ()
     patterns = tuple(_DEFAULT_PROTECTED_PATTERNS) + configured
     dimensions = call_dimensions(call)
     for path in (dimensions["path"], call.target):
