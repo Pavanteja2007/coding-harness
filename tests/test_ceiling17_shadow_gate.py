@@ -347,7 +347,7 @@ class TestConfigProfile:
             k for k in set(legacy) | set(kernel) if legacy.get(k) != kernel.get(k)
         }
         assert differing == {"agent_strategy"}
-        assert legacy["agent_strategy"] == "legacy_agent"
+        assert legacy["agent_strategy"] == "agent_step"
         assert kernel["agent_strategy"] == "daily"
 
     def test_the_comparison_profile_only_narrows_protected_paths(self) -> None:

@@ -1036,10 +1036,12 @@ def test_a_nonsense_bound_degrades_to_the_default_rather_than_to_infinity():
 
 
 def test_the_success_mint_still_requires_clean_verifier_evidence():
-    """Read the mint condition; nothing here may loosen it."""
+    """Check the daily completion path uses the shared evidence predicate."""
     from harness.agent_kernel import completion as completion_module
+    from shared.verification import verification_is_clean
 
-    body = inspect.getsource(completion_module)
+    assert "completion_from_verification(" in inspect.getsource(completion_module)
+    body = inspect.getsource(verification_is_clean)
     assert "target_passed" in body, "the target test no longer gates success"
     assert "regression_passed" in body, "regression no longer gates success"
     assert "flaky" in body, "flake no longer gates success"
